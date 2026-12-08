@@ -1,0 +1,118 @@
+name: CI and Release WipGate
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked
+      - name: Build release binary for parity verification
+        run: cargo build --release --locked
+      - name: Run Python stdlib tests
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s python -p "test_*.py" -v
+      - name: Run Rust vs Python black-box parity suite
+        env:
+          WIPGATE_RUST_BIN: target/release/wipgate
+          WIPGATE_PY_SCRIPT: python/wipgate.py
+        run: python3 -B -W error::ResourceWarning tests/parity_test.py
+      - name: Run reproducible terminal demo
+        env:
+          WIPGATE_BIN: target/release/wipgate
+        run: bash scripts/demo.sh
+      - name: Run reproducible hint accuracy and latency benchmark
+        env:
+          WIPGATE_RUST_BIN: target/release/wipgate
+          WIPGATE_PY_SCRIPT: python/wipgate.py
+        run: python3 -B scripts/bench_hint.py
+
+  build:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: wipgate-macos-aarch64.tar.gz
+            bin: wipgate
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: wipgate-macos-x86_64.tar.gz
+            bin: wipgate
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: wipgate-linux-x86_64.tar.gz
+            bin: wipgate
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: wipgate-windows-x86_64.zip
+            bin: wipgate.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          tar -C dist -czf ${{ matrix.archive }} ${{ matrix.bin }}
+          shasum -a 256 ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          Compress-Archive -Path dist/${{ matrix.bin }} -DestinationPath ${{ matrix.archive }}
+          $hash = (Get-FileHash ${{ matrix.archive }} -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.archive }}" | Out-File -Encoding ascii ${{ matrix.archive }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.archive }}.sha256
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS
+        run: cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt

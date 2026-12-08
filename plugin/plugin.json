@@ -1,0 +1,13 @@
+{
+  "name": "wipgate",
+  "displayName": "WipGate",
+  "version": "0.1.0",
+  "description": "Dead-end memory and SQLite-enforced WIP limits for AI coding agents, with day-one git/markdown seeding, Claude Code prompt hooks, and verified benchmark gates.",
+  "author": "WipGate Contributors",
+  "license": "MIT",
+  "suggestedPrompts": [
+    "/wipgate",
+    "/wipgate seed-git app",
+    "/wipgate verdict 1"
+  ]
+}

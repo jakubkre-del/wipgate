@@ -1,0 +1,18 @@
+[package]
+name = "wipgate"
+version = "0.1.0"
+edition = "2021"
+description = "Dead-end memory and SQLite-enforced WIP limits for AI coding agents"
+
+[lib]
+name = "wipgate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wipgate"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
