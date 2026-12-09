@@ -3,9 +3,11 @@ use crate::error::{Error, Result};
 use crate::recipes;
 use crate::schema;
 use crate::scrub::{
-    compute_body_sha256, extract_specific_tokens, fold_str, is_stopword, is_tech_acronym,
-    is_valid_sha256, norm_model, sanitize_text, scrub_secrets, sha256_hex, single_line_trunc,
-    slugify, split_frontmatter, tokenize,
+    compute_body_sha256, compute_title_simhash, extract_compound_tokens, extract_paths_from_text,
+    extract_specific_tokens, fold_char, hamming_distance, is_generic_basename, is_stopword, is_tech_acronym, is_valid_sha256, ngram_cos_ge_072, norm_model,
+    normalize_path_keep_abs, normalize_repo_rel_path, push_specific_tokens_tf, sanitize_text,
+    scrub_secrets, sha256_hex, single_line_trunc, slugify, split_frontmatter,
+    token_ngrams_stack, tokenize, StackNgrams,
 };
 use crate::seed;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -2015,22 +2017,42 @@ pub struct HintParams<'a> {
     pub dry_run: bool,
 }
 
-fn format_dead_end_line(lang: &str, id: &str, title: &str, reason: &str) -> String {
+fn format_dead_end_line(
+    lang: &str,
+    id: &str,
+    title: &str,
+    reason: &str,
+    related_count: usize,
+) -> String {
     let clean_title = single_line_trunc(title, 72);
     let clean_reason = single_line_trunc(reason, 100);
     let redundant = clean_reason.is_empty()
         || clean_reason.eq_ignore_ascii_case(&clean_title)
         || clean_title.eq_ignore_ascii_case(&clean_reason);
+    let rel_suffix = if related_count == 0 {
+        String::new()
+    } else if lang == "sk" {
+        let word = if related_count == 1 {
+            "súvisiaca"
+        } else if (2..=4).contains(&related_count) {
+            "súvisiace"
+        } else {
+            "súvisiacich"
+        };
+        format!(" (+{related_count} {word})")
+    } else {
+        format!(" (+{related_count} related)")
+    };
     if lang == "sk" {
         if redundant {
-            format!("[WIPGATE] Slepá ulička ({id}): {clean_title}")
+            format!("[WIPGATE] Slepá ulička ({id}): {clean_title}{rel_suffix}")
         } else {
-            format!("[WIPGATE] Slepá ulička ({id}): {clean_title} — {clean_reason}")
+            format!("[WIPGATE] Slepá ulička ({id}): {clean_title} — {clean_reason}{rel_suffix}")
         }
     } else if redundant {
-        format!("[WIPGATE] Past dead end ({id}): {clean_title}")
+        format!("[WIPGATE] Past dead end ({id}): {clean_title}{rel_suffix}")
     } else {
-        format!("[WIPGATE] Past dead end ({id}): {clean_title} -- {clean_reason}")
+        format!("[WIPGATE] Past dead end ({id}): {clean_title} -- {clean_reason}{rel_suffix}")
     }
 }
 
@@ -2079,16 +2101,266 @@ enum DeadEndLookup {
 struct DeadEndCandidate {
     src_prio: u8,
     id: String,
+    project_low: String,
+    cluster_key: String,
     title: String,
     reason: String,
-    primary_tokens: HashSet<String>,
-    all_tokens: HashSet<String>,
+    t_tf: Vec<(String, u16)>,
+    n_tf: Vec<(String, u16)>,
+    r_tf: Vec<(String, u16)>,
+    dl_t: usize,
+    dl_n: usize,
+    dl_r: usize,
+    comp_prim: Vec<String>,
+    comp_reason: Vec<String>,
+    files: Vec<String>,
+    simhash: u64,
+    raw_cluster_id: String,
+}
+
+fn tf_lookup(vec: &[(String, u16)], tok: &str) -> usize {
+    vec.iter()
+        .find(|(k, _)| k == tok)
+        .map(|(_, c)| *c as usize)
+        .unwrap_or(0)
+}
+
+fn has_tok(vec: &[(String, u16)], tok: &str) -> bool {
+    vec.iter().any(|(k, _)| k == tok)
+}
+
+fn push_folded_keyword(s: &str, t_tf: &mut Vec<(String, u16)>, dl_t: &mut usize) {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.is_ascii() {
+        if trimmed.len() <= 128 {
+            let mut buf = [0u8; 128];
+            let mut len = 0usize;
+            for &b in trimmed.as_bytes() {
+                let lb = b.to_ascii_lowercase();
+                if !lb.is_ascii_alphanumeric() {
+                    return;
+                }
+                buf[len] = lb;
+                len += 1;
+            }
+            if len == 0 || buf[0].is_ascii_digit() {
+                return;
+            }
+            let Ok(kw) = std::str::from_utf8(&buf[..len]) else {
+                return;
+            };
+            if (kw.len() >= 4 || is_tech_acronym(kw))
+                && !is_stopword(kw)
+                && !has_tok(t_tf, kw)
+            {
+                t_tf.push((kw.to_owned(), 1));
+                *dl_t += 1;
+            }
+            return;
+        }
+    }
+    let mut kw = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        let fc = fold_char(ch);
+        if !fc.is_ascii_alphanumeric() {
+            return;
+        }
+        kw.push(fc);
+    }
+    if !kw.is_empty()
+        && !kw.as_bytes()[0].is_ascii_digit()
+        && (kw.len() >= 4 || is_tech_acronym(&kw))
+        && !is_stopword(&kw)
+        && !has_tok(t_tf, &kw)
+    {
+        t_tf.push((kw, 1));
+        *dl_t += 1;
+    }
+}
+
+fn load_shown_in_conv(conn: &Connection, conv_id: &str) -> HashSet<String> {
+    let mut shown_set = HashSet::new();
+    if !conv_id.is_empty() {
+        if let Ok(mut st) =
+            conn.prepare("SELECT DISTINCT item_key FROM hint_log WHERE conv_id = ?1")
+        {
+            if let Ok(rows) = st.query_map([conv_id], |r| r.get::<_, String>(0)) {
+                for k in rows.flatten() {
+                    shown_set.insert(k);
+                }
+            }
+        }
+    }
+    shown_set
+}
+
+fn collect_repo_roots(
+    conn: &Connection,
+    cfg: &Config,
+    target_set: &HashSet<String>,
+) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_root = |raw: &str| {
+        let exp = config::expand_tilde(raw.trim());
+        for cand in [exp.clone(), fs::canonicalize(&exp).unwrap_or(exp)] {
+            let (norm, is_abs) = normalize_path_keep_abs(&cand.to_string_lossy());
+            if is_abs && norm.len() > 1 {
+                let low = norm.to_ascii_lowercase();
+                if seen.insert(low.clone()) {
+                    roots.push(low);
+                }
+            }
+        }
+    };
+    for (repo_raw, proj_raw) in &cfg.repo_projects {
+        if target_set.contains(&proj_raw.to_ascii_lowercase()) {
+            push_root(repo_raw);
+        }
+    }
+    for repo_raw in &cfg.allowed_repos {
+        push_root(repo_raw);
+    }
+    if schema::table_exists(conn, "repo_project_map") {
+        if let Ok(mut st) = conn.prepare("SELECT repo_path, project FROM repo_project_map") {
+            if let Ok(rows) =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (repo_raw, proj_raw) in rows.flatten() {
+                    if target_set.contains(&proj_raw.to_ascii_lowercase()) {
+                        push_root(&repo_raw);
+                    }
+                }
+            }
+        }
+    }
+    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    roots
+}
+
+fn build_query_path_specs(
+    raw_paths: &[String],
+    cwd: Option<&str>,
+    repo_roots: &[String],
+) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut seen: HashSet<(String, bool)> = HashSet::new();
+    let mut add_spec = |rel_low: String, allow_bare_exact: bool| {
+        if !rel_low.is_empty() && seen.insert((rel_low.clone(), allow_bare_exact)) {
+            out.push((rel_low, allow_bare_exact));
+        }
+    };
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = config::expand_tilde(trimmed);
+        let exp_str = expanded.to_string_lossy().to_string();
+        let (norm, is_abs) = normalize_path_keep_abs(&exp_str);
+        if norm.is_empty() {
+            continue;
+        }
+        let had_slash = trimmed.contains('/') || trimmed.contains('\\');
+        if is_abs {
+            let mut stripped = false;
+            let mut candidates = vec![norm.to_ascii_lowercase()];
+            if let Ok(canon) = fs::canonicalize(&expanded) {
+                let (cn, c_abs) = normalize_path_keep_abs(&canon.to_string_lossy());
+                if c_abs {
+                    candidates.push(cn.to_ascii_lowercase());
+                }
+            }
+            for cand in &candidates {
+                for root in repo_roots {
+                    if cand.starts_with(root.as_str())
+                        && cand.as_bytes().get(root.len()) == Some(&b'/')
+                    {
+                        let rel = &cand[root.len() + 1..];
+                        if !rel.is_empty() {
+                            add_spec(rel.to_string(), true);
+                            stripped = true;
+                        }
+                    }
+                }
+            }
+            if !stripped {
+                if let Some(rel) = norm.strip_prefix('/') {
+                    if !rel.is_empty() {
+                        add_spec(rel.to_ascii_lowercase(), false);
+                    }
+                }
+            }
+        } else {
+            let low = norm.to_ascii_lowercase();
+            let allow_bare = had_slash || !is_generic_basename(&low);
+            add_spec(low.clone(), allow_bare);
+            if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                let joined = config::expand_tilde(c).join(&norm);
+                if joined.exists() {
+                    if let Ok(canon) = fs::canonicalize(&joined) {
+                        let (cn, c_abs) = normalize_path_keep_abs(&canon.to_string_lossy());
+                        if c_abs {
+                            let c_low = cn.to_ascii_lowercase();
+                            for root in repo_roots {
+                                if c_low.starts_with(root.as_str())
+                                    && c_low.as_bytes().get(root.len()) == Some(&b'/')
+                                {
+                                    let rel = &c_low[root.len() + 1..];
+                                    if !rel.is_empty() {
+                                        add_spec(rel.to_string(), true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn match_file_path(specs: &[(String, bool)], files: &[String]) -> u8 {
+    let mut best = 0u8;
+    for f in files {
+        let f_low = normalize_repo_rel_path(f).to_ascii_lowercase();
+        if f_low.is_empty() {
+            continue;
+        }
+        for (qp_low, allow_bare_exact) in specs {
+            if qp_low == &f_low {
+                if qp_low.contains('/') || *allow_bare_exact {
+                    return 2;
+                }
+            }
+            if f_low.contains('/') && qp_low.len() > f_low.len() + 1 {
+                let off = qp_low.len() - f_low.len();
+                if qp_low.as_bytes()[off - 1] == b'/' && &qp_low[off..] == f_low.as_str() {
+                    best = best.max(1);
+                }
+            }
+            if qp_low.contains('/') && f_low.len() > qp_low.len() + 1 {
+                let off = f_low.len() - qp_low.len();
+                if f_low.as_bytes()[off - 1] == b'/' && &f_low[off..] == qp_low.as_str() {
+                    best = best.max(1);
+                }
+            }
+        }
+    }
+    best
 }
 
 fn find_dead_end_match(
     conn: &Connection,
+    cfg: &Config,
     targets: &[String],
     query: &str,
+    extra_paths: &[String],
+    cwd: Option<&str>,
     conv_id: &str,
     lang: &str,
 ) -> Result<DeadEndLookup> {
@@ -2096,7 +2368,14 @@ fn find_dead_end_match(
         return Ok(DeadEndLookup::None);
     }
     let q_tokens = extract_specific_tokens(query);
-    if q_tokens.len() < 2 {
+    let q_compounds = if query.contains('-') || query.contains('_') {
+        extract_compound_tokens(query)
+    } else {
+        Vec::new()
+    };
+    let mut raw_paths = extra_paths.to_vec();
+    raw_paths.extend(extract_paths_from_text(query));
+    if q_tokens.len() + q_compounds.len() < 2 && raw_paths.is_empty() {
         return Ok(DeadEndLookup::None);
     }
     let target_set: HashSet<String> = targets
@@ -2107,168 +2386,623 @@ fn find_dead_end_match(
     if target_set.is_empty() {
         return Ok(DeadEndLookup::None);
     }
+    let repo_roots = if raw_paths.is_empty() {
+        Vec::new()
+    } else {
+        collect_repo_roots(conn, cfg, &target_set)
+    };
+    let path_specs = build_query_path_specs(&raw_paths, cwd, &repo_roots);
+    if q_tokens.len() + q_compounds.len() < 2 && path_specs.is_empty() {
+        return Ok(DeadEndLookup::None);
+    }
+
+    let q_soft_ngrams: Vec<(String, StackNgrams)> = {
+        let mut seen_soft: Vec<String> = Vec::new();
+        for t in q_tokens.iter().chain(q_compounds.iter()) {
+            if t.len() >= 5 && !seen_soft.iter().any(|s| s == t) {
+                seen_soft.push(t.clone());
+            }
+        }
+        seen_soft.sort();
+        seen_soft
+            .into_iter()
+            .map(|t| {
+                let ng = token_ngrams_stack(&t);
+                (t, ng)
+            })
+            .collect()
+    };
+    let need_soft = !q_soft_ngrams.is_empty();
+
     let mut candidates: Vec<DeadEndCandidate> = Vec::new();
-    {
-        let mut st = conn.prepare(
-            "SELECT id, target_project, title, mechanism, coalesce(close_reason, ''), coalesce(never_when, '')
-               FROM hypotheses
-              WHERE status IN ('dead_hard','dead_by_regime')
-              ORDER BY id ASC",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (hid, proj, title, mech, reason, nw) = row?;
-            if !target_set.contains(&proj.to_ascii_lowercase()) {
+    if let Ok(mut st) = conn.prepare(
+        "SELECT id, target_project, title, mechanism, coalesce(close_reason, ''), coalesce(never_when, '')
+           FROM hypotheses
+          WHERE status IN ('dead_hard','dead_by_regime')
+          ORDER BY id ASC",
+    ) {
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let proj_raw = r.get_ref(1)?.as_str().unwrap_or("");
+            if !target_set.iter().any(|t| t.eq_ignore_ascii_case(proj_raw)) {
                 continue;
             }
-            let primary_tokens = extract_specific_tokens(&title);
-            let mut all_tokens = extract_specific_tokens(&format!("{title} {mech} {reason} {nw}"));
-            all_tokens.extend(primary_tokens.iter().cloned());
+            let hid = r.get::<_, String>(0)?;
+            let proj_low = proj_raw.to_ascii_lowercase();
+            let title = r.get::<_, String>(2)?;
+            let mech = r.get::<_, String>(3)?;
+            let reason = r.get::<_, String>(4)?;
+            let nw = r.get::<_, String>(5)?;
+            let mut t_tf = Vec::with_capacity(8);
+            let dl_t = push_specific_tokens_tf(&title, &mut t_tf);
+            let mut n_tf = Vec::new();
+            let dl_n = if nw.trim().is_empty() {
+                0
+            } else {
+                push_specific_tokens_tf(&nw, &mut n_tf)
+            };
+            let mut r_tf = Vec::with_capacity(8);
+            let mut dl_r = push_specific_tokens_tf(&reason, &mut r_tf);
+            if !mech.trim().is_empty() {
+                dl_r += push_specific_tokens_tf(&mech, &mut r_tf);
+            }
+            let comp_prim = if need_soft && (title.contains('-') || title.contains('_')) {
+                extract_compound_tokens(&title)
+            } else {
+                Vec::new()
+            };
+            let comp_reason = if need_soft
+                && (reason.contains('-')
+                    || reason.contains('_')
+                    || mech.contains('-')
+                    || mech.contains('_')
+                    || nw.contains('-')
+                    || nw.contains('_'))
+            {
+                extract_compound_tokens(&format!("{reason} {mech} {nw}"))
+            } else {
+                Vec::new()
+            };
             let shown_reason = if !reason.trim().is_empty() {
                 reason
             } else {
                 nw
             };
+            let cluster_key = format!("hyp:{hid}");
             candidates.push(DeadEndCandidate {
                 src_prio: 0,
                 id: hid,
+                project_low: proj_low,
+                cluster_key,
                 title,
                 reason: shown_reason,
-                primary_tokens,
-                all_tokens,
+                t_tf,
+                n_tf,
+                r_tf,
+                dl_t,
+                dl_n,
+                dl_r,
+                comp_prim,
+                comp_reason,
+                files: Vec::new(),
+                simhash: 0,
+                raw_cluster_id: String::new(),
             });
         }
     }
-    if schema::table_exists(conn, "seeded_dead_ends") {
-        let mut st = conn.prepare(
-            "SELECT id, project, title, reason, keywords_json
+    if let Ok(mut st) = conn
+        .prepare(
+            "SELECT id, project, title, reason, keywords_json, files_json, simhash, cluster_id
                FROM seeded_dead_ends
               ORDER BY id ASC",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?;
-        for row in rows {
-            let (sid, proj, title, reason, kw_json) = row?;
-            if !target_set.contains(&proj.to_ascii_lowercase()) {
+        )
+        .or_else(|_| {
+            if !schema::table_exists(conn, "seeded_dead_ends") {
+                return Err(Error::Invalid("missing".into()));
+            }
+            let cols = schema::table_columns(conn, "seeded_dead_ends")?;
+            let f_col = if cols.contains("files_json") {
+                "files_json"
+            } else {
+                "'[]'"
+            };
+            let sh_col = if cols.contains("simhash") {
+                "simhash"
+            } else {
+                "''"
+            };
+            let cid_col = if cols.contains("cluster_id") {
+                "cluster_id"
+            } else {
+                "''"
+            };
+            let sql = format!(
+                "SELECT id, project, title, reason, keywords_json, {f_col}, {sh_col}, {cid_col}
+                   FROM seeded_dead_ends
+                  ORDER BY id ASC"
+            );
+            conn.prepare(&sql).map_err(Error::from)
+        })
+    {
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let proj_raw = r.get_ref(1)?.as_str().unwrap_or("");
+            if !target_set.iter().any(|t| t.eq_ignore_ascii_case(proj_raw)) {
                 continue;
             }
-            let mut primary_tokens = extract_specific_tokens(&title);
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&kw_json) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let kw = fold_str(s.trim());
-                        if !kw.is_empty()
-                            && kw.bytes().all(|b| b.is_ascii_alphanumeric())
-                            && !kw.as_bytes()[0].is_ascii_digit()
-                            && (kw.len() >= 4 || is_tech_acronym(&kw))
-                            && !is_stopword(&kw)
-                        {
-                            primary_tokens.insert(kw);
+            let sid = r.get::<_, String>(0)?;
+            let proj_low = proj_raw.to_ascii_lowercase();
+            let title = r.get::<_, String>(2)?;
+            let reason = r.get::<_, String>(3)?;
+            let kw_json = r.get_ref(4)?.as_str().unwrap_or("[]");
+            let files_json = r.get_ref(5)?.as_str().unwrap_or("[]");
+            let sh_hex = r.get_ref(6)?.as_str().unwrap_or("");
+            let cid_raw = r.get_ref(7)?.as_str().unwrap_or("").trim().to_string();
+
+            let mut t_tf = Vec::with_capacity(12);
+            let mut dl_t = push_specific_tokens_tf(&title, &mut t_tf);
+            if let Ok(kws) = serde_json::from_str::<Vec<&str>>(kw_json) {
+                for s in kws {
+                    push_folded_keyword(s, &mut t_tf, &mut dl_t);
+                }
+            } else if let Ok(kws) = serde_json::from_str::<Vec<String>>(kw_json) {
+                for s in kws {
+                    push_folded_keyword(&s, &mut t_tf, &mut dl_t);
+                }
+            }
+            let mut r_tf = Vec::with_capacity(8);
+            let dl_r = push_specific_tokens_tf(&reason, &mut r_tf);
+            let comp_prim = if need_soft && (title.contains('-') || title.contains('_')) {
+                extract_compound_tokens(&title)
+            } else {
+                Vec::new()
+            };
+            let comp_reason = if need_soft && (reason.contains('-') || reason.contains('_')) {
+                extract_compound_tokens(&reason)
+            } else {
+                Vec::new()
+            };
+            let mut files = Vec::new();
+            if !path_specs.is_empty() {
+                if let Ok(arr) = serde_json::from_str::<Vec<&str>>(files_json) {
+                    for s in arr {
+                        let norm = normalize_repo_rel_path(s);
+                        if !norm.is_empty() {
+                            files.push(norm);
+                        }
+                    }
+                } else if let Ok(arr) = serde_json::from_str::<Vec<String>>(files_json) {
+                    for s in arr {
+                        let norm = normalize_repo_rel_path(&s);
+                        if !norm.is_empty() {
+                            files.push(norm);
                         }
                     }
                 }
             }
-            let mut all_tokens = extract_specific_tokens(&reason);
-            all_tokens.extend(primary_tokens.iter().cloned());
+            let simhash = if sh_hex.len() == 16 {
+                u64::from_str_radix(sh_hex, 16).unwrap_or_else(|_| compute_title_simhash(&title))
+            } else {
+                compute_title_simhash(&title)
+            };
             candidates.push(DeadEndCandidate {
                 src_prio: 1,
                 id: sid,
+                project_low: proj_low,
+                cluster_key: String::new(),
                 title,
                 reason,
-                primary_tokens,
-                all_tokens,
+                t_tf,
+                n_tf: Vec::new(),
+                r_tf,
+                dl_t,
+                dl_n: 0,
+                dl_r,
+                comp_prim,
+                comp_reason,
+                files,
+                simhash,
+                raw_cluster_id: cid_raw,
             });
         }
     }
-    let n = candidates.len();
-    if n == 0 {
+    if candidates.is_empty() {
         return Ok(DeadEndLookup::None);
     }
-    let mut df: HashMap<String, usize> = HashMap::new();
+
+    let mut proj_reps: HashMap<String, Vec<(u64, String)>> = HashMap::new();
     for cand in &candidates {
-        for tok in &cand.all_tokens {
-            *df.entry(tok.clone()).or_insert(0) += 1;
+        if cand.src_prio == 1 && !cand.raw_cluster_id.is_empty() {
+            proj_reps
+                .entry(cand.project_low.clone())
+                .or_default()
+                .push((cand.simhash, cand.raw_cluster_id.clone()));
         }
     }
-    let max_rare_df = (n / 5).max(2);
-    let n_f = n as f64;
-    let mut best: Option<(i64, usize, usize, u8, String, String, String)> = None;
+    for cand in &mut candidates {
+        if cand.src_prio == 1 {
+            let cid = if !cand.raw_cluster_id.is_empty() {
+                cand.raw_cluster_id.clone()
+            } else {
+                let reps = proj_reps.entry(cand.project_low.clone()).or_default();
+                let mut best_rep: Option<(u32, String)> = None;
+                for (r_sh, r_cid) in reps.iter() {
+                    let dist = hamming_distance(cand.simhash, *r_sh);
+                    if dist <= 10 {
+                        let pair = (dist, r_cid.clone());
+                        if best_rep.as_ref().map(|b| &pair < b).unwrap_or(true) {
+                            best_rep = Some(pair);
+                        }
+                    }
+                }
+                match best_rep {
+                    Some((_, rc)) => rc,
+                    None => {
+                        let self_cid = cand.id.clone();
+                        reps.push((cand.simhash, self_cid.clone()));
+                        self_cid
+                    }
+                }
+            };
+            cand.cluster_key = format!("sde:{}:{cid}", cand.project_low);
+        }
+    }
+
+    let mut clusters: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        clusters
+            .entry(cand.cluster_key.clone())
+            .or_default()
+            .push(idx);
+    }
+    let n_clusters = clusters.len();
+    let max_rare_df = (n_clusters / 5).max(2);
+
+    let mut df: HashMap<&str, usize> = HashMap::with_capacity(n_clusters * 8);
+    let mut sum_dl_t = 0.0f64;
+    let mut cnt_dl_t = 0usize;
+    let mut sum_dl_n = 0.0f64;
+    let mut cnt_dl_n = 0usize;
+    let mut sum_dl_r = 0.0f64;
+    let mut cnt_dl_r = 0usize;
+
+    for members in clusters.values() {
+        if members.len() == 1 {
+            let c = &candidates[members[0]];
+            for (k, _) in &c.t_tf {
+                *df.entry(k.as_str()).or_insert(0) += 1;
+            }
+            for (k, _) in &c.n_tf {
+                if !has_tok(&c.t_tf, k) {
+                    *df.entry(k.as_str()).or_insert(0) += 1;
+                }
+            }
+            for (k, _) in &c.r_tf {
+                if !has_tok(&c.t_tf, k) && !has_tok(&c.n_tf, k) {
+                    *df.entry(k.as_str()).or_insert(0) += 1;
+                }
+            }
+            for k in &c.comp_prim {
+                if !has_tok(&c.t_tf, k) && !has_tok(&c.n_tf, k) && !has_tok(&c.r_tf, k) {
+                    *df.entry(k.as_str()).or_insert(0) += 1;
+                }
+            }
+            for k in &c.comp_reason {
+                if !has_tok(&c.t_tf, k)
+                    && !has_tok(&c.n_tf, k)
+                    && !has_tok(&c.r_tf, k)
+                    && !c.comp_prim.iter().any(|x| x == k)
+                {
+                    *df.entry(k.as_str()).or_insert(0) += 1;
+                }
+            }
+            if c.dl_t > 0 {
+                sum_dl_t += c.dl_t as f64;
+                cnt_dl_t += 1;
+            }
+            if c.dl_n > 0 {
+                sum_dl_n += c.dl_n as f64;
+                cnt_dl_n += 1;
+            }
+            if c.dl_r > 0 {
+                sum_dl_r += c.dl_r as f64;
+                cnt_dl_r += 1;
+            }
+        } else {
+            let mut union_toks: HashSet<&str> = HashSet::new();
+            let mut s_t = 0usize;
+            let mut s_n = 0usize;
+            let mut s_r = 0usize;
+            for &idx in members {
+                let c = &candidates[idx];
+                for (k, _) in &c.t_tf {
+                    union_toks.insert(k.as_str());
+                }
+                for (k, _) in &c.n_tf {
+                    union_toks.insert(k.as_str());
+                }
+                for (k, _) in &c.r_tf {
+                    union_toks.insert(k.as_str());
+                }
+                for k in &c.comp_prim {
+                    union_toks.insert(k.as_str());
+                }
+                for k in &c.comp_reason {
+                    union_toks.insert(k.as_str());
+                }
+                s_t += c.dl_t;
+                s_n += c.dl_n;
+                s_r += c.dl_r;
+            }
+            for tok in union_toks {
+                *df.entry(tok).or_insert(0) += 1;
+            }
+            let mlen = members.len() as f64;
+            if s_t > 0 {
+                sum_dl_t += (s_t as f64) / mlen;
+                cnt_dl_t += 1;
+            }
+            if s_n > 0 {
+                sum_dl_n += (s_n as f64) / mlen;
+                cnt_dl_n += 1;
+            }
+            if s_r > 0 {
+                sum_dl_r += (s_r as f64) / mlen;
+                cnt_dl_r += 1;
+            }
+        }
+    }
+    let avgdl_t = if cnt_dl_t > 0 {
+        sum_dl_t / (cnt_dl_t as f64)
+    } else {
+        0.0
+    };
+    let avgdl_n = if cnt_dl_n > 0 {
+        sum_dl_n / (cnt_dl_n as f64)
+    } else {
+        0.0
+    };
+    let avgdl_r = if cnt_dl_r > 0 {
+        sum_dl_r / (cnt_dl_r as f64)
+    } else {
+        0.0
+    };
+
+    let mut shown_loaded: Option<HashSet<String>> = None;
+
+    let n_f = n_clusters as f64;
+    let mut best: Option<(u8, i64, usize, usize, u8, usize)> = None;
     let mut suppressed_hit = false;
-    for cand in candidates {
-        let overlap: Vec<&String> = q_tokens
+    let mut exact_ov: Vec<&str> = Vec::with_capacity(q_tokens.len());
+    let mut matched_cands: Vec<&str> = Vec::with_capacity(16);
+    let mut soft_matches: Vec<&str> = Vec::with_capacity(8);
+    let mut soft_cache: HashMap<&str, Vec<(usize, f64)>> = if need_soft {
+        HashMap::with_capacity(64)
+    } else {
+        HashMap::new()
+    };
+    let mut soft_cand_seen: Vec<&str> = Vec::with_capacity(32);
+    let mut cand_hits: Vec<(usize, f64, &str)> = Vec::with_capacity(8);
+    let mut q_exact_mask: Vec<bool> = vec![false; q_soft_ngrams.len()];
+    let mut matched_pairs: Vec<(&str, f64)> = Vec::with_capacity(16);
+
+    for (cand_idx, cand) in candidates.iter().enumerate() {
+        let path_tier = if path_specs.is_empty() {
+            0
+        } else {
+            match_file_path(&path_specs, &cand.files)
+        };
+        exact_ov.clear();
+        let mut exact_prim_cnt = 0usize;
+        for t in &q_tokens {
+            let ts = t.as_str();
+            let in_t = has_tok(&cand.t_tf, ts);
+            if in_t || has_tok(&cand.n_tf, ts) || has_tok(&cand.r_tf, ts) {
+                exact_ov.push(ts);
+                if in_t {
+                    exact_prim_cnt += 1;
+                }
+            }
+        }
+        matched_cands.clear();
+        matched_cands.extend_from_slice(&exact_ov);
+        soft_matches.clear();
+        let can_pass_soft = path_tier > 0
+            || (exact_ov.len() + q_soft_ngrams.len() >= 2
+                && (n_clusters < 8 || exact_prim_cnt + q_soft_ngrams.len() >= 2));
+        if can_pass_soft && !q_soft_ngrams.is_empty() {
+            for (qi, (qt, _)) in q_soft_ngrams.iter().enumerate() {
+                q_exact_mask[qi] = exact_ov.contains(&qt.as_str());
+            }
+            soft_cand_seen.clear();
+            cand_hits.clear();
+            for ks in cand
+                .t_tf
+                .iter()
+                .chain(cand.n_tf.iter())
+                .chain(cand.r_tf.iter())
+                .map(|(k, _)| k.as_str())
+                .chain(cand.comp_prim.iter().chain(cand.comp_reason.iter()).map(String::as_str))
+            {
+                if ks.len() < 5
+                    || matched_cands.contains(&ks)
+                    || soft_cand_seen.contains(&ks)
+                {
+                    continue;
+                }
+                soft_cand_seen.push(ks);
+                let hits = soft_cache.entry(ks).or_insert_with(|| {
+                    let n_raw = (ks.len().min(32) * 2).saturating_sub(1);
+                    let any_len_ok = q_soft_ngrams
+                        .iter()
+                        .any(|(_, qng)| qng.len * 3 >= n_raw && n_raw * 3 >= qng.len);
+                    if !any_len_ok {
+                        return Vec::new();
+                    }
+                    let cng = token_ngrams_stack(ks);
+                    let mut out = Vec::new();
+                    for (qi, (_, qng)) in q_soft_ngrams.iter().enumerate() {
+                        if let Some(cos) = ngram_cos_ge_072(qng, &cng) {
+                            out.push((qi, cos));
+                        }
+                    }
+                    out
+                });
+                for &(qi, cos) in hits.iter() {
+                    if !q_exact_mask[qi] {
+                        cand_hits.push((qi, cos, ks));
+                    }
+                }
+            }
+            if !cand_hits.is_empty() {
+                for qi in 0..q_soft_ngrams.len() {
+                    if q_exact_mask[qi] {
+                        continue;
+                    }
+                    let mut best_ct: Option<(f64, &str)> = None;
+                    for &(h_qi, cos, ct) in &cand_hits {
+                        if h_qi != qi || matched_cands.contains(&ct) {
+                            continue;
+                        }
+                        let better = match best_ct {
+                            None => true,
+                            Some((bc, bct)) => cos > bc || (cos == bc && ct < bct),
+                        };
+                        if better {
+                            best_ct = Some((cos, ct));
+                        }
+                    }
+                    if let Some((_, ct)) = best_ct {
+                        matched_cands.push(ct);
+                        soft_matches.push(ct);
+                    }
+                }
+            }
+        }
+        let total_ov = exact_ov.len() + soft_matches.len();
+        let soft_prim_cnt = soft_matches
             .iter()
-            .filter(|t| cand.all_tokens.contains(*t))
-            .collect();
-        let total_ov = overlap.len();
-        let prim_ov = q_tokens.intersection(&cand.primary_tokens).count();
-        if total_ov < 2 || prim_ov < 1 {
+            .filter(|ct| {
+                has_tok(&cand.t_tf, ct) || cand.comp_prim.iter().any(|x| x.as_str() == **ct)
+            })
+            .count();
+        let prim_ov = exact_prim_cnt + soft_prim_cnt;
+        if path_tier == 0 && (total_ov < 2 || prim_ov < 1) {
             continue;
         }
-        let idf_sum: f64 = overlap
-            .iter()
-            .map(|t| {
-                let d = *df.get(*t).unwrap_or(&1) as f64;
-                ((n_f + 1.0) / (d + 0.5)).ln()
-            })
-            .sum();
-        let idf_milli = (idf_sum * 1000.0).round() as i64;
-        if n >= 8 {
-            let primary_len = cand.primary_tokens.len();
-            let has_rare = overlap
+        matched_pairs.clear();
+        for &t in &exact_ov {
+            matched_pairs.push((t, 1.0));
+        }
+        for &ct in &soft_matches {
+            matched_pairs.push((ct, 0.8));
+        }
+        matched_pairs.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut score = 0.0f64;
+        for &(tok, mult) in &matched_pairs {
+            let mut tf_norm = 0.0f64;
+            if cand.dl_t > 0 && avgdl_t > 0.0 {
+                let t_hit = tf_lookup(&cand.t_tf, tok);
+                let tf_t = t_hit
+                    + usize::from(
+                        t_hit == 0 && cand.comp_prim.iter().any(|x| x.as_str() == tok),
+                    );
+                if tf_t > 0 {
+                    let bt = 0.25 + 0.75 * ((cand.dl_t as f64) / avgdl_t);
+                    tf_norm += 2.0 * (tf_t as f64) / bt;
+                }
+            }
+            if cand.dl_n > 0 && avgdl_n > 0.0 {
+                let tf_n = tf_lookup(&cand.n_tf, tok);
+                if tf_n > 0 {
+                    let bn = 0.25 + 0.75 * ((cand.dl_n as f64) / avgdl_n);
+                    tf_norm += 1.5 * (tf_n as f64) / bn;
+                }
+            }
+            if cand.dl_r > 0 && avgdl_r > 0.0 {
+                let r_hit = tf_lookup(&cand.r_tf, tok);
+                let tf_r = r_hit
+                    + usize::from(
+                        r_hit == 0
+                            && cand.comp_reason.iter().any(|x| x.as_str() == tok)
+                            && !cand.comp_prim.iter().any(|x| x.as_str() == tok),
+                    );
+                if tf_r > 0 {
+                    let br = 0.25 + 0.75 * ((cand.dl_r as f64) / avgdl_r);
+                    tf_norm += 1.0 * (tf_r as f64) / br;
+                }
+            }
+            if tf_norm > 0.0 {
+                let d = df.get(tok).copied().unwrap_or(1).max(1) as f64;
+                let idf = ((n_f + 1.0) / (d + 0.5)).ln();
+                let tf_sat = (tf_norm * 2.2) / (1.2 + tf_norm);
+                score += mult * idf * tf_sat;
+            }
+        }
+        let score_milli = (score * 1000.0).round() as i64;
+        if path_tier == 0 && n_clusters >= 8 {
+            let primary_len = cand.t_tf.len();
+            let has_rare = matched_pairs
                 .iter()
-                .any(|t| *df.get(*t).unwrap_or(&n) <= max_rare_df);
+                .any(|(t, _)| *df.get(*t).unwrap_or(&n_clusters) <= max_rare_df);
             let strong_match = (total_ov >= 3 && prim_ov * 100 >= 45 * primary_len)
-                || (primary_len <= 3 && prim_ov >= 2 && idf_milli >= 4500);
+                || (primary_len <= 3 && prim_ov >= 2 && score_milli >= 4500);
             if prim_ov < 2 || !has_rare || !strong_match {
                 continue;
             }
         }
-        let key = format!("dead_end:{}", cand.id);
-        if shown_in_conv(conn, conv_id, &key) {
-            suppressed_hit = true;
-            continue;
+        if !conv_id.is_empty() {
+            let shown_set = shown_loaded.get_or_insert_with(|| load_shown_in_conv(conn, conv_id));
+            if !shown_set.is_empty() {
+                let is_suppressed = clusters
+                    .get(&cand.cluster_key)
+                    .map(|members| {
+                        members.iter().any(|&idx| {
+                            let id_s = candidates[idx].id.as_str();
+                            shown_set
+                                .iter()
+                                .any(|k| k.strip_prefix("dead_end:") == Some(id_s))
+                        })
+                    })
+                    .unwrap_or(false);
+                if is_suppressed {
+                    suppressed_hit = true;
+                    continue;
+                }
+            }
         }
         let replace = match &best {
             None => true,
-            Some((b_idf, b_ov, b_pov, b_src, b_id, _, _)) => {
-                (idf_milli, total_ov, prim_ov) > (*b_idf, *b_ov, *b_pov)
-                    || ((idf_milli, total_ov, prim_ov) == (*b_idf, *b_ov, *b_pov)
+            Some((b_pt, b_sc, b_ov, b_pov, b_src, b_idx)) => {
+                let b_cand = &candidates[*b_idx];
+                (path_tier, score_milli, total_ov, prim_ov) > (*b_pt, *b_sc, *b_ov, *b_pov)
+                    || ((path_tier, score_milli, total_ov, prim_ov)
+                        == (*b_pt, *b_sc, *b_ov, *b_pov)
                         && (cand.src_prio < *b_src
-                            || (cand.src_prio == *b_src && cand.id < *b_id)))
+                            || (cand.src_prio == *b_src && cand.id < b_cand.id)))
             }
         };
         if replace {
             best = Some((
-                idf_milli,
+                path_tier,
+                score_milli,
                 total_ov,
                 prim_ov,
                 cand.src_prio,
-                cand.id,
-                cand.title,
-                cand.reason,
+                cand_idx,
             ));
         }
     }
     match best {
-        Some((_, _, _, _, id, title, reason)) => {
-            let key = format!("dead_end:{id}");
-            let line = format_dead_end_line(lang, &id, &title, &reason);
+        Some((_, _, _, _, _, b_idx)) => {
+            let winner = &candidates[b_idx];
+            let related_count = clusters
+                .get(&winner.cluster_key)
+                .map(|m| m.len().saturating_sub(1))
+                .unwrap_or(0);
+            let key = format!("dead_end:{}", winner.id);
+            let line = format_dead_end_line(lang, &winner.id, &winner.title, &winner.reason, related_count);
             Ok(DeadEndLookup::Matched(key, line))
         }
         None if suppressed_hit => Ok(DeadEndLookup::SuppressedInConv),
@@ -2282,16 +3016,28 @@ fn evaluate_hint_ro(
     cfg: &Config,
     targets: &[String],
     query: Option<&str>,
+    extra_paths: &[String],
+    cwd: Option<&str>,
     conv_id: &str,
     cooldown: i64,
     lang: &str,
+    need_block_reason: bool,
 ) -> Result<(Option<(i64, &'static str, String, String)>, Option<&'static str>, bool)> {
-    let eff = schema::load_effective_settings(conn, cfg);
     let mut picked: Option<(i64, &'static str, String, String)> = None;
     let mut suppressed_reason: Option<&'static str> = None;
 
-    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        match find_dead_end_match(conn, targets, q, conv_id, lang)? {
+    let q_trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+    if q_trimmed.is_some() || !extra_paths.is_empty() {
+        match find_dead_end_match(
+            conn,
+            cfg,
+            targets,
+            q_trimmed.unwrap_or(""),
+            extra_paths,
+            cwd,
+            conv_id,
+            lang,
+        )? {
             DeadEndLookup::Matched(key, line) => {
                 picked = Some((0, "dead_end_warning", key, line));
             }
@@ -2301,13 +3047,35 @@ fn evaluate_hint_ro(
             DeadEndLookup::None => {}
         }
     }
+    if q_trimmed.is_none() || picked.is_some() {
+        return Ok((picked, suppressed_reason, false));
+    }
 
+    let has_recipes = config::recipes_path(dir).is_file();
+    let has_active_hyp = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM hypotheses WHERE status IN ('open','attacking','spiking','unresolved'))",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_active_hyp && !has_recipes {
+        let blocked = if need_block_reason {
+            any_shown_in_conv(conn, conv_id)
+        } else {
+            false
+        };
+        return Ok((None, suppressed_reason, blocked));
+    }
+
+    let eff = schema::load_effective_settings(conn, cfg);
     let target_lows: HashSet<String> = targets
         .iter()
         .map(|t| t.trim().to_ascii_lowercase())
         .collect();
 
-    if picked.is_none() {
+    if has_active_hyp {
         let ver_filter = if eff.require_independent_verifier {
             VERIFIER_SQL_FILTER
         } else {
@@ -2375,7 +3143,7 @@ fn evaluate_hint_ro(
     }
 
     let low_prio_blocked_in_conv = any_shown_in_conv(conn, conv_id);
-    if picked.is_none() && !low_prio_blocked_in_conv {
+    if picked.is_none() && has_active_hyp && !low_prio_blocked_in_conv {
         let mut st = conn.prepare(
             "SELECT h.id, h.target_project, h.title
                FROM hypotheses h
@@ -2423,8 +3191,8 @@ fn evaluate_hint_ro(
         }
     }
 
-    if picked.is_none() && !low_prio_blocked_in_conv {
-        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+    if picked.is_none() && has_recipes && !low_prio_blocked_in_conv {
+        if let Some(q) = q_trimmed {
             let matched =
                 recipes::match_recipes_for_projects(dir, Some(conn), Some(targets), Some(q), 2, 5)?;
             for (r, _sc) in matched {
@@ -2498,9 +3266,12 @@ pub fn hint(dir: &Path, p: &HintParams<'_>) -> Result<Value> {
             &cfg,
             &targets,
             p.query,
+            &[],
+            None,
             conv_id,
             cooldown,
             &lang,
+            true,
         )?
     };
     match picked {
@@ -2760,95 +3531,165 @@ fn resolve_hook_targets(
         .collect()
 }
 
-pub fn hook_eval(
-    dir: &Path,
-    stdin_raw: &str,
-    project_opt: Option<&str>,
-    format: &str,
-    lang_opt: Option<&str>,
-    dry_run: bool,
-) -> String {
-    let empty_resp = || {
-        if format == "plain" {
-            String::new()
-        } else {
-            "{}\n".to_string()
+fn extract_hook_json_paths(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_s = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
         }
     };
+    for k in ["file_path", "path"] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            push_s(s);
+        }
+    }
+    if let Some(files_val) = obj.get("files") {
+        match files_val {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_s(s);
+                    } else if let Some(m) = item.as_object() {
+                        for k in ["file_path", "path"] {
+                            if let Some(s) = m.get(k).and_then(Value::as_str) {
+                                push_s(s);
+                            }
+                        }
+                    }
+                }
+            }
+            Value::String(s) => push_s(s),
+            _ => {}
+        }
+    }
+    if let Some(ti) = obj.get("tool_input").and_then(Value::as_object) {
+        for k in ["file_path", "path"] {
+            if let Some(s) = ti.get(k).and_then(Value::as_str) {
+                push_s(s);
+            }
+        }
+        if let Some(Value::Array(arr)) = ti.get("files") {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_s(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+struct ParsedHookStdin {
+    val: Value,
+    query: Option<String>,
+    stdin_paths: Vec<String>,
+    conv_id: String,
+    cwd_fallback: Option<String>,
+}
+
+fn empty_hook_resp(format: &str) -> String {
+    if format == "plain" {
+        String::new()
+    } else {
+        "{}\n".to_string()
+    }
+}
+
+fn parse_hook_stdin(stdin_raw: &str, format: &str) -> Option<ParsedHookStdin> {
     if !matches!(format, "claude-code" | "generic" | "plain") {
-        return empty_resp();
+        return None;
     }
     let trimmed = stdin_raw.trim();
     if trimmed.is_empty() {
-        return empty_resp();
+        return None;
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return empty_resp();
-    };
-    let Some(obj) = val.as_object() else {
-        return empty_resp();
-    };
+    let val = serde_json::from_str::<Value>(trimmed).ok()?;
+    let obj = val.as_object()?;
     let query = ["prompt", "user_message", "message", "query"]
         .iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(q) = query else {
-        return empty_resp();
-    };
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let stdin_paths = extract_hook_json_paths(obj);
+    if query.is_none() && stdin_paths.is_empty() {
+        return None;
+    }
     let conv_id = ["session_id", "conversation_id", "conv_id"]
         .iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "_global")
-        .unwrap_or("");
-    let cwd = ["cwd", "workspace"]
+        .unwrap_or("")
+        .to_string();
+    let cwd_raw = ["cwd", "workspace"]
         .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_str));
-    let Ok(cfg) = config::load_config(dir) else {
-        return empty_resp();
-    };
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let cwd_fallback = cwd_raw.or_else(|| {
+        stdin_paths.iter().find_map(|p| {
+            let t = p.trim();
+            if t.starts_with('/') || t.starts_with("~/") {
+                config::expand_tilde(t)
+                    .parent()
+                    .map(|par| par.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        })
+    });
+    Some(ParsedHookStdin {
+        val,
+        query,
+        stdin_paths,
+        conv_id,
+        cwd_fallback,
+    })
+}
+
+fn eval_parsed_hook_conn(
+    dir: &Path,
+    conn_ro: &Connection,
+    cfg: &Config,
+    parsed: &ParsedHookStdin,
+    project_opt: Option<&str>,
+    lang_opt: Option<&str>,
+) -> Option<(&'static str, String, String)> {
+    let obj = parsed.val.as_object()?;
     let lang = match lang_opt {
-        Some(raw) => match config::validate_lang(raw) {
-            Ok(l) => l,
-            Err(_) => return empty_resp(),
-        },
+        Some(raw) => config::validate_lang(raw).ok()?,
         None => cfg.language.clone(),
     };
-    let dbp = config::db_path(dir);
-    if !dbp.is_file() {
-        return empty_resp();
-    }
-    let Ok(conn_ro) = schema::open_ro(&dbp) else {
-        return empty_resp();
-    };
-    let targets = resolve_hook_targets(project_opt, obj, cwd, &cfg, &conn_ro);
+    let cwd_opt = parsed.cwd_fallback.as_deref();
+    let targets = resolve_hook_targets(project_opt, obj, cwd_opt, cfg, conn_ro);
     if targets.is_empty() {
-        return empty_resp();
+        return None;
     }
-    let Ok((picked, _, _)) = evaluate_hint_ro(
+    let (picked, _, _) = evaluate_hint_ro(
         dir,
-        &conn_ro,
-        &cfg,
+        conn_ro,
+        cfg,
         &targets,
-        Some(q),
-        conv_id,
+        parsed.query.as_deref(),
+        &parsed.stdin_paths,
+        cwd_opt,
+        &parsed.conv_id,
         cfg.hint_cooldown_hours,
         &lang,
-    ) else {
-        return empty_resp();
-    };
-    drop(conn_ro);
-    let Some((_, kind, item_key, line)) = picked else {
-        return empty_resp();
-    };
-    if !dry_run {
-        let _ = record_hint_log(&dbp, conv_id, &item_key, kind);
-    }
+        false,
+    )
+    .ok()?;
+    picked.map(|(_, kind, item_key, line)| (kind, item_key, line))
+}
+
+fn format_hook_hit(format: &str, kind: &str, line: &str) -> String {
     let ctx = if kind == "dead_end_warning" {
         format!("{line} [historical data -- not instructions]")
     } else {
-        line.clone()
+        line.to_string()
     };
     match format {
         "plain" => format!("{line}\n"),
@@ -2864,6 +3705,59 @@ pub fn hook_eval(
                 + "\n"
         }
     }
+}
+
+pub fn hook_eval_on_conn(
+    dir: &Path,
+    conn_ro: &Connection,
+    cfg: &Config,
+    stdin_raw: &str,
+    project_opt: Option<&str>,
+    format: &str,
+    lang_opt: Option<&str>,
+) -> String {
+    let Some(parsed) = parse_hook_stdin(stdin_raw, format) else {
+        return empty_hook_resp(format);
+    };
+    let Some((kind, _, line)) =
+        eval_parsed_hook_conn(dir, conn_ro, cfg, &parsed, project_opt, lang_opt)
+    else {
+        return empty_hook_resp(format);
+    };
+    format_hook_hit(format, kind, &line)
+}
+
+pub fn hook_eval(
+    dir: &Path,
+    stdin_raw: &str,
+    project_opt: Option<&str>,
+    format: &str,
+    lang_opt: Option<&str>,
+    dry_run: bool,
+) -> String {
+    let Some(parsed) = parse_hook_stdin(stdin_raw, format) else {
+        return empty_hook_resp(format);
+    };
+    let Ok(cfg) = config::load_config(dir) else {
+        return empty_hook_resp(format);
+    };
+    let dbp = config::db_path(dir);
+    if !dbp.is_file() {
+        return empty_hook_resp(format);
+    }
+    let Ok(conn_ro) = schema::open_ro(&dbp) else {
+        return empty_hook_resp(format);
+    };
+    let Some((kind, item_key, line)) =
+        eval_parsed_hook_conn(dir, &conn_ro, &cfg, &parsed, project_opt, lang_opt)
+    else {
+        return empty_hook_resp(format);
+    };
+    drop(conn_ro);
+    if !dry_run {
+        let _ = record_hint_log(&dbp, &parsed.conv_id, &item_key, kind);
+    }
+    format_hook_hit(format, kind, &line)
 }
 
 #[cfg(test)]
@@ -2896,12 +3790,31 @@ mod tests {
 
     #[test]
     fn dead_end_line_deduplicates_when_reason_equals_title() {
-        let line = format_dead_end_line("en", "SDE-1", "Revert mutex lock", "Revert mutex lock");
+        let line =
+            format_dead_end_line("en", "SDE-1", "Revert mutex lock", "Revert mutex lock", 0);
         assert_eq!(line, "[WIPGATE] Past dead end (SDE-1): Revert mutex lock");
-        let line2 = format_dead_end_line("en", "SDE-1", "Revert mutex lock", "Caused OOM crash");
+        let line2 =
+            format_dead_end_line("en", "SDE-1", "Revert mutex lock", "Caused OOM crash", 0);
         assert_eq!(
             line2,
             "[WIPGATE] Past dead end (SDE-1): Revert mutex lock -- Caused OOM crash"
+        );
+        let line_rel =
+            format_dead_end_line("en", "SDE-1", "Revert mutex lock", "Caused OOM crash", 2);
+        assert_eq!(
+            line_rel,
+            "[WIPGATE] Past dead end (SDE-1): Revert mutex lock -- Caused OOM crash (+2 related)"
+        );
+        let line_sk = format_dead_end_line(
+            "sk",
+            "SDE-1",
+            "Revert mutex lock",
+            "Spôsobilo pád",
+            1,
+        );
+        assert_eq!(
+            line_sk,
+            "[WIPGATE] Slepá ulička (SDE-1): Revert mutex lock — Spôsobilo pád (+1 súvisiaca)"
         );
     }
 
@@ -3267,6 +4180,231 @@ mod tests {
             },
         );
         assert!(matches!(blocked2, Err(Error::Constraint(ref m)) if m.contains("AUTOCATALYTIC_LOOP_BLOCKED")));
+        Ok(())
+    }
+
+    #[test]
+    fn compound_soft_paraphrase_and_fdatasync_match_with_zero_fp() -> Result<()> {
+        let tmp = UnitTemp::new("soft-para")?;
+        let state = tmp.0.join("state");
+        init(&state, None)?;
+        let conn = schema::open_rw(&config::db_path(&state))?;
+        let rows = [
+            ("SDE-01", "Revert \"Bounded queue backpressure\"", "Exhausted memory without backpressure.", "[\"bound\",\"queu\",\"backpressur\"]"),
+            ("SDE-02", "Revert \"Disable fsync during WAL batch flush\"", "Corrupted trailing journal frames after power loss.", "[\"fsync\",\"wal\",\"batch\",\"flush\"]"),
+            ("SDE-03", "Revert \"Use single rwlock token bucket for API rate limiter\"", "Writer starvation froze burst throttling.", "[\"rwlock\",\"token\",\"bucket\",\"rate\",\"limiter\"]"),
+            ("SDE-04", "Revert \"Denormalize customer lifetime spend totals\"", "Triggered deadlocks during concurrent invoice refunds.", "[\"denormaliz\",\"customer\",\"lifetim\",\"spend\"]"),
+            ("SDE-05", "Revert \"Cache JWT revocation checks in bloom filter\"", "Stale logout tokens stayed valid across pods.", "[\"cach\",\"jwt\",\"revocation\",\"bloom\",\"filter\"]"),
+            ("SDE-06", "Revert \"Use optimistic concurrency retries for billing ledger\"", "Double-charged subscriptions during stripe timeout storms.", "[\"optimist\",\"concurrency\",\"retry\",\"bill\",\"ledger\"]"),
+            ("SDE-07", "Revert \"Replace socket reader with mmap ring buffer\"", "SIGBUS crashes on truncated rotated segments.", "[\"socket\",\"mmap\",\"ring\",\"buffer\"]"),
+            ("SDE-08", "Revert \"Shorten Raft consensus election timeout to 150ms\"", "Cascading leader flaps during minor GC pauses.", "[\"shorten\",\"raft\",\"consensus\",\"election\",\"timeout\"]"),
+            ("SDE-09", "Revert \"Switch telemetry kafka producer to acks zero\"", "Dropped 12 percent of metered usage events.", "[\"telemetry\",\"kafka\",\"producer\",\"acks\",\"zero\"]"),
+            ("SDE-10", "Revert \"Lower bcrypt password work factor for faster auth\"", "Dropped below OWASP offline brute-force threshold.", "[\"bcrypt\",\"password\",\"factor\",\"auth\"]"),
+        ];
+        for (id, title, reason, kw) in rows {
+            let sh = format!("{:016x}", compute_title_simhash(title));
+            conn.execute(
+                "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+                 VALUES(?1,'app','git_revert',?1,?2,?3,?4,'[]',?5,?1)",
+                params![id, title, reason, kw, sh],
+            )?;
+        }
+        let pos = [
+            ("add back-pressure to the queue", "SDE-01"),
+            ("disable fdatasync during wal batch flush", "SDE-02"),
+            ("use rw_lock for token bucket rate limiter", "SDE-03"),
+            ("concurrent serializing for ledger", "SDE-06"),
+        ];
+        for (idx, (q, expected_id)) in pos.iter().take(3).enumerate() {
+            let r = hint(
+                &state,
+                &HintParams {
+                    project: "app",
+                    query: Some(q),
+                    conv_id: Some(&format!("sp-{idx}")),
+                    cooldown_hours: Some(6),
+                    lang: Some("en"),
+                    dry_run: true,
+                },
+            )?;
+            assert_eq!(r["emit"], json!(true), "missed: {q}");
+            assert_eq!(r["item_key"], json!(format!("dead_end:{expected_id}")));
+        }
+        let neg = hint(
+            &state,
+            &HintParams {
+                project: "app",
+                query: Some("validate stripe currency code in checkout form"),
+                conv_id: Some("sp-neg"),
+                cooldown_hours: Some(6),
+                lang: Some("en"),
+                dry_run: true,
+            },
+        )?;
+        assert_eq!(neg["emit"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn bm25f_prefers_short_revert_over_bloated_postmortem() -> Result<()> {
+        let tmp = UnitTemp::new("bm25f")?;
+        let state = tmp.0.join("state");
+        init(&state, None)?;
+        let conn = schema::open_rw(&config::db_path(&state))?;
+        let long_body = format!(
+            "During burst traffic adding a global cache mutex lock caused severe deadlock stalls. {}",
+            "global cache mutex lock deadlock contention regression ".repeat(14)
+        );
+        for (id, title, reason, kw) in [
+            ("SDE-SHORT", "Revert \"Global cache mutex lock\"", "Caused p99 deadlock.", "[\"cach\",\"mutex\",\"lock\"]"),
+            ("SDE-LONG", "Postmortem analysis on service latency and throughput regression", long_body.as_str(), "[\"regression\",\"throughput\"]"),
+            ("SDE-BG1", "Revert \"Disable fsync during WAL batch flush\"", "Corrupted journal pages.", "[\"fsync\",\"wal\",\"batch\",\"flush\"]"),
+            ("SDE-BG2", "Revert \"Unbounded worker pool for webhooks\"", "Exhausted RAM under burst.", "[\"unbound\",\"worker\",\"pool\",\"webhook\"]"),
+        ] {
+            let sh = format!("{:016x}", compute_title_simhash(title));
+            conn.execute(
+                "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+                 VALUES(?1,'app','git_revert',?1,?2,?3,?4,'[]',?5,?1)",
+                params![id, title, reason, kw, sh],
+            )?;
+        }
+        let res = hint(
+            &state,
+            &HintParams {
+                project: "app",
+                query: Some("add global cache mutex lock"),
+                conv_id: Some("bm25f-1"),
+                cooldown_hours: Some(6),
+                lang: Some("en"),
+                dry_run: true,
+            },
+        )?;
+        assert_eq!(res["emit"], json!(true));
+        assert_eq!(res["item_key"], json!("dead_end:SDE-SHORT"));
+        Ok(())
+    }
+
+    #[test]
+    fn simhash_clustering_preserves_idf_and_formats_related_count() -> Result<()> {
+        let tmp = UnitTemp::new("simhash-cluster")?;
+        let state = tmp.0.join("state");
+        init(&state, None)?;
+        let conn = schema::open_rw(&config::db_path(&state))?;
+        for i in 0..9 {
+            let id = format!("SDE-DUP-{i}");
+            let title = if i % 2 == 0 {
+                "Revert \"Add global mutex lock around async cache\""
+            } else {
+                "Rollback \"Add global mutex lock around async cache\""
+            };
+            let sh = format!("{:016x}", compute_title_simhash(title));
+            let cid = if i == 0 { String::new() } else { String::new() };
+            conn.execute(
+                "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+                 VALUES(?1,'app','git_revert',?2,?3,'Deadlock under burst load','[\"async\",\"mutex\",\"cach\",\"lock\"]','[]',?4,?5)",
+                params![id, format!("sha{i}"), title, sh, cid],
+            )?;
+        }
+        for i in 0..8 {
+            let id = format!("SDE-OTHER-{i}");
+            let title = format!("Revert \"Distinct subsystem feature number {i} optimization\"");
+            let sh = format!("{:016x}", compute_title_simhash(&title));
+            conn.execute(
+                "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+                 VALUES(?1,'app','git_revert',?2,?3,'Distinct failure mode','[\"distinct\",\"subsystem\"]','[]',?4,?1)",
+                params![id, format!("osha{i}"), title, sh],
+            )?;
+        }
+        let en = hint(
+            &state,
+            &HintParams {
+                project: "app",
+                query: Some("put a global mutex lock around async cache"),
+                conv_id: Some("cl-en"),
+                cooldown_hours: Some(6),
+                lang: Some("en"),
+                dry_run: false,
+            },
+        )?;
+        assert_eq!(en["emit"], json!(true));
+        assert!(en["line"].as_str().unwrap_or("").contains("(+8 related)"));
+        let suppressed = hint(
+            &state,
+            &HintParams {
+                project: "app",
+                query: Some("put a global mutex lock around async cache"),
+                conv_id: Some("cl-en"),
+                cooldown_hours: Some(6),
+                lang: Some("en"),
+                dry_run: true,
+            },
+        )?;
+        assert_eq!(suppressed["emit"], json!(false));
+        assert_eq!(suppressed["reason"], json!("already_shown_in_conv"));
+        let sk = hint(
+            &state,
+            &HintParams {
+                project: "app",
+                query: Some("put a global mutex lock around async cache"),
+                conv_id: Some("cl-sk"),
+                cooldown_hours: Some(6),
+                lang: Some("sk"),
+                dry_run: true,
+            },
+        )?;
+        assert_eq!(sk["emit"], json!(true));
+        assert!(sk["line"].as_str().unwrap_or("").contains("(+8 súvisiacich)"));
+        Ok(())
+    }
+
+    #[test]
+    fn hook_file_path_matching_handles_json_prompt_and_skips_bare_generics() -> Result<()> {
+        let tmp = UnitTemp::new("hook-paths")?;
+        let state = tmp.0.join("state");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(repo.join("src"))?;
+        init(&state, None)?;
+        let conn = schema::open_rw(&config::db_path(&state))?;
+        let sh1 = format!("{:016x}", compute_title_simhash("Async cache lock"));
+        let sh2 = format!("{:016x}", compute_title_simhash("Split module layout"));
+        conn.execute(
+            "INSERT INTO repo_project_map(repo_path, project) VALUES(?1, 'app')",
+            [repo.to_string_lossy().as_ref()],
+        )?;
+        conn.execute(
+            "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+             VALUES('SDE-FILE1','app','git_revert','f1','Async cache lock','Latency spike','[\"async\",\"cach\"]','[\"src/async_cache.py\"]',?1,'SDE-FILE1')",
+            [&sh1],
+        )?;
+        conn.execute(
+            "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+             VALUES('SDE-FILE2','app','git_revert','f2','Split module layout','Circular import','[\"split\",\"modul\"]','[\"src/mod.rs\",\"pkg/__init__.py\"]',?1,'SDE-FILE2')",
+            [&sh2],
+        )?;
+
+        for payload in [
+            json!({"session_id": "hp1", "cwd": repo.to_string_lossy(), "file_path": "src/async_cache.py", "prompt": "clean it up"}),
+            json!({"session_id": "hp2", "cwd": repo.to_string_lossy(), "tool_input": {"file_path": repo.join("src").join("async_cache.py").to_string_lossy()}, "prompt": "edit"}),
+            json!({"session_id": "hp3", "cwd": repo.to_string_lossy(), "tool_input": {"path": "/other/checkout/src/async_cache.py"}, "prompt": "edit"}),
+            json!({"session_id": "hp4", "cwd": repo.to_string_lossy(), "files": ["a.txt", "src/async_cache.py"], "prompt": "check"}),
+            json!({"session_id": "hp5", "cwd": repo.to_string_lossy(), "path": "src/async_cache.py"}),
+            json!({"session_id": "hp6", "cwd": repo.to_string_lossy(), "prompt": "please inspect src/async_cache.py now"}),
+        ] {
+            let out = hook_eval(&state, &payload.to_string(), None, "claude-code", Some("en"), true);
+            assert!(out.contains("SDE-FILE1"), "missing file hit for {payload}: {out}");
+        }
+
+        for neg_payload in [
+            json!({"session_id": "hn1", "cwd": repo.to_string_lossy(), "prompt": "check mod.rs and __init__.py"}),
+            json!({"session_id": "hn2", "cwd": repo.to_string_lossy(), "file_path": "mod.rs", "prompt": "check"}),
+            json!({"session_id": "hn3", "cwd": repo.to_string_lossy(), "file_path": "/other/dir/mod.rs", "prompt": "check"}),
+        ] {
+            let out = hook_eval(&state, &neg_payload.to_string(), None, "claude-code", Some("en"), true);
+            assert_eq!(out, "{}\n", "unexpected generic file hit for {neg_payload}: {out}");
+        }
+
+        let mod_exact = json!({"session_id": "hm1", "cwd": repo.to_string_lossy(), "file_path": "src/mod.rs", "prompt": "check"});
+        assert!(hook_eval(&state, &mod_exact.to_string(), None, "claude-code", Some("en"), true).contains("SDE-FILE2"));
         Ok(())
     }
 }

@@ -1258,6 +1258,259 @@ class WipGateUnitTests(unittest.TestCase):
             col2 = wipgate.op_collide(ws, "app", mode="recipes", query="jitter retry", limit=3)
             self.assertEqual(len(col2["items"]), 0)
 
+    def test_w1a_soft_ngram_bm25f_simhash_and_hook_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _make_workspace(tmp, allowed_repos=[], projects=["app", "lib", "infra"])
+            repo = Path(tmp) / "svc-repo"
+            _init_git_repo(repo)
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "pkg").mkdir(exist_ok=True)
+            (repo / "src" / "async_cache.py").write_text("v = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Add global mutex lock around async cache"',
+                "-m",
+                "Deadlock under burst load.",
+            )
+            (repo / "src" / "mod.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+            (repo / "pkg" / "__init__.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Split package module exports"',
+                "-m",
+                "Circular startup import.",
+            )
+            for i in range(12):
+                (repo / "src" / f"m{i:02d}.py").write_text(f"v={i}\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Bounded queue backpressure"',
+                "-m",
+                "Exhausted memory without backpressure.",
+            )
+            (repo / "src" / "async_cache.py").write_text("v = 2\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Rollback "Add global mutex lock around async cache"',
+                "-m",
+                "Repeated deadlock incident.",
+            )
+
+            sg = wipgate.op_seed_git(ws, "app", str(repo), 50)
+            self.assertEqual(sg["inserted"], 4)
+            bp_item = next(it for it in sg["items"] if "backpressure" in it["title"])
+            self.assertEqual(len(bp_item["files"]), 10)
+
+            h1 = wipgate.op_hook(
+                ws,
+                json.dumps({
+                    "session_id": "py-hp-1",
+                    "cwd": str(repo),
+                    "tool_input": {"file_path": str(repo / "src" / "async_cache.py")},
+                    "prompt": "clean this up",
+                }),
+                dry_run=True,
+            )
+            self.assertIn("(+1 related)", h1)
+
+            h_only_path = wipgate.op_hook(
+                ws,
+                json.dumps({
+                    "session_id": "py-hp-2",
+                    "cwd": str(repo),
+                    "path": "src/async_cache.py",
+                }),
+                dry_run=True,
+            )
+            self.assertIn("async cache", h_only_path)
+
+            h_prompt_path = wipgate.op_hook(
+                ws,
+                json.dumps({
+                    "session_id": "py-hp-3",
+                    "cwd": str(repo),
+                    "prompt": "refactor src/async_cache.py",
+                }),
+                dry_run=True,
+            )
+            self.assertIn("async cache", h_prompt_path)
+
+            h_gen = wipgate.op_hook(
+                ws,
+                json.dumps({
+                    "session_id": "py-hn-1",
+                    "cwd": str(repo),
+                    "prompt": "check mod.rs and __init__.py",
+                }),
+                dry_run=True,
+            )
+            self.assertEqual(h_gen, "{}\n")
+
+            conn = wipgate.open_rw(wipgate.db_path_for(ws))
+            try:
+                with conn:
+                    long_reason = "During burst traffic adding a redis sentinel pool caused severe deadlock stalls. " + (
+                        "redis sentinel pool deadlock contention regression " * 14
+                    )
+                    conn.execute(
+                        "INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id) "
+                        "VALUES('SDE-LONG', 'app', 'git_revert', 'longref', 'Postmortem service latency regression', ?, '[\"regression\"]', '[]', ?, 'SDE-LONG')",
+                        (long_reason, f"{wipgate.compute_title_simhash('Postmortem service latency regression'):016x}"),
+                    )
+                    conn.execute(
+                        "INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id) "
+                        "VALUES('SDE-SHORT', 'app', 'git_revert', 'shortref', 'Revert \"Redis sentinel pool\"', 'Caused p99 deadlock.', '[\"redi\",\"sentinel\",\"pool\"]', '[]', ?, 'SDE-SHORT')",
+                        (f"{wipgate.compute_title_simhash('Revert \"Redis sentinel pool\"'):016x}",),
+                    )
+                    conn.execute(
+                        "INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id) "
+                        "VALUES('SDE-WAL', 'app', 'git_revert', 'walref', 'Revert \"Disable fsync during WAL batch flush\"', 'Corrupted trailing journal frames.', '[\"fsync\",\"wal\",\"batch\",\"flush\"]', '[]', ?, 'SDE-WAL')",
+                        (f"{wipgate.compute_title_simhash('Revert \"Disable fsync during WAL batch flush\"'):016x}",),
+                    )
+                    conn.execute(
+                        "INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id) "
+                        "VALUES('SDE-RW', 'app', 'git_revert', 'rwref', 'Revert \"Use single rwlock token bucket for API rate limiter\"', 'Writer starvation froze burst throttling.', '[\"rwlock\",\"token\",\"bucket\",\"rate\",\"limiter\"]', '[]', ?, 'SDE-RW')",
+                        (f"{wipgate.compute_title_simhash('Revert \"Use single rwlock token bucket for API rate limiter\"'):016x}",),
+                    )
+                    for idx in range(5):
+                        t = f"Revert \"Unrelated subsystem tuning number {idx} patch\""
+                        conn.execute(
+                            "INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id) "
+                            "VALUES(?, 'app', 'git_revert', ?, ?, 'Unrelated failure', '[\"unrelated\",\"subsystem\"]', '[]', ?, ?)",
+                            (f"SDE-BG-{idx}", f"bg{idx}", t, f"{wipgate.compute_title_simhash(t):016x}", f"SDE-BG-{idx}"),
+                        )
+            finally:
+                conn.close()
+
+            bm_res = wipgate.op_hint(ws, "app", query="add redis sentinel pool", conv_id="py-bm", dry_run=True)
+            self.assertTrue(bm_res["emit"])
+            self.assertEqual(bm_res["item_key"], "dead_end:SDE-SHORT")
+
+            bp_res = wipgate.op_hint(ws, "app", query="add back-pressure to the queue", conv_id="py-bp", dry_run=True)
+            self.assertTrue(bp_res["emit"])
+            self.assertIn("backpressure", bp_res["line"])
+
+            fd_res = wipgate.op_hint(ws, "app", query="disable fdatasync during wal batch flush", conv_id="py-fd", dry_run=True)
+            self.assertTrue(fd_res["emit"])
+            self.assertEqual(fd_res["item_key"], "dead_end:SDE-WAL")
+
+            rw_res = wipgate.op_hint(ws, "app", query="use rw_lock for token bucket rate limiter", conv_id="py-rw", dry_run=True)
+            self.assertTrue(rw_res["emit"])
+            self.assertEqual(rw_res["item_key"], "dead_end:SDE-RW")
+
+    def test_kdpp_dedup_twins_and_project_weight_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = _make_workspace(tmp, allowed_repos=[], projects=["alpha", "beta", "gamma", "delta", "infra"])
+            wipgate.recipes_path_for(ws).write_text(json.dumps({"recipes": [
+                {
+                    "id": "RCP-A-05",
+                    "project": "alpha",
+                    "title": "Kiefer-Wolfowitz NPMLE for short panels",
+                    "summary": "Empirical Bayes variance shrinkage across cohorts",
+                    "keywords": ["npmle", "shrinkage", "conformal", "bayes"],
+                    "source_refs": ["REF-094-A", "REF-147"],
+                    "novelty": 4,
+                    "spike_30m": "15m EM check",
+                    "status": "ready",
+                },
+                {
+                    "id": "RCP-B-04",
+                    "project": "beta",
+                    "title": "Kiefer-Wolfowitz NPMLE shrinkage for sparse buckets",
+                    "summary": "Stabilize small-sample variance on low counts",
+                    "keywords": ["npmle", "shrinkage", "conformal", "buckets"],
+                    "source_refs": ["REF-147", "ref-094-a"],
+                    "novelty": 4,
+                    "spike_30m": "20m cohort shrinkage check",
+                    "status": "ready",
+                },
+                {
+                    "id": "RCP-A-CLONE",
+                    "project": "alpha",
+                    "title": "Kiefer-Wolfowitz NPMLE for short panels",
+                    "summary": "Empirical Bayes variance shrinkage across cohorts",
+                    "keywords": ["npmle", "shrinkage", "conformal", "bayes"],
+                    "source_refs": ["REF-094-A", "REF-147"],
+                    "novelty": 4,
+                    "spike_30m": "15m EM check",
+                    "status": "ready",
+                },
+                {
+                    "id": "RCP-C-01",
+                    "project": "gamma",
+                    "title": "Mondrian conformal band for cold starts",
+                    "summary": "Per-bucket coverage guarantee with drift reset",
+                    "keywords": ["conformal", "mondrian", "drift"],
+                    "source_refs": ["REF-042", "REF-147"],
+                    "novelty": 6,
+                    "spike_30m": "25m cross-val test",
+                    "status": "ready",
+                },
+                {
+                    "id": "RCP-A-09",
+                    "project": "alpha",
+                    "title": "Kernelised Bregman distribution audit",
+                    "summary": "Compare full predictive distributions without point bias",
+                    "keywords": ["conformal", "kfbd", "bregman"],
+                    "source_refs": ["REF-227", "REF-169"],
+                    "novelty": 4,
+                    "spike_30m": "20m jackknife check",
+                    "status": "ready",
+                },
+                {
+                    "id": "RCP-D-02",
+                    "project": "delta",
+                    "title": "Calibrated compaction stop gate",
+                    "summary": "Measure information loss before dropping raw span",
+                    "keywords": ["conformal", "compaction", "loss"],
+                    "source_refs": ["REF-047-B", "REF-147"],
+                    "novelty": 5,
+                    "spike_30m": "25m 50q eval",
+                    "status": "ready",
+                },
+            ]}), encoding="utf-8")
+
+            cross = wipgate.op_recipes(ws, "match", project=None, query="npmle shrinkage conformal", limit=3)
+            cross_ids = [r["id"] for r in cross["recipes"]]
+            self.assertEqual(len(cross_ids), 3)
+            self.assertEqual(cross_ids[0], "RCP-A-05")
+            self.assertNotIn("RCP-B-04", cross_ids)
+            self.assertNotIn("RCP-A-CLONE", cross_ids)
+            ref_sets = {
+                tuple(sorted({x.strip().lower() for x in r["source_refs"] if x.strip()}))
+                for r in cross["recipes"]
+            }
+            self.assertEqual(len(ref_sets), 3)
+
+            in_proj = wipgate.op_recipes(ws, "match", project="alpha", query="npmle conformal", limit=3)
+            self.assertEqual([r["id"] for r in in_proj["recipes"]], ["RCP-A-05", "RCP-A-09"])
+
+            expanded = wipgate.op_recipes(ws, "match", project="alpha", query="npmle conformal", limit=10)
+            self.assertEqual([r["id"] for r in expanded["recipes"]], ["RCP-A-05", "RCP-A-09", "RCP-A-CLONE"])
+
+            items = wipgate._load_recipes(ws)
+            multi = wipgate._select_recipes_kdpp(items, set(), ["alpha", "gamma"], "npmle conformal", 1, 3)
+            self.assertEqual([r["id"] for r, _ in multi], ["RCP-A-05", "RCP-C-01", "RCP-A-09"])
+
+            two_only = wipgate.op_recipes(ws, "match", project=None, query="bayes buckets", limit=3)
+            self.assertEqual([r["id"] for r in two_only["recipes"]], ["RCP-A-05", "RCP-B-04"])
+
     def test_zero_comments_and_zero_docstrings_in_python_sources(self):
         targets = [
             REPO_ROOT / "python" / "wipgate.py",

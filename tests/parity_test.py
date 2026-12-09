@@ -1868,6 +1868,393 @@ class ParityTestSuite(unittest.TestCase):
             self.assertEqual(st["rust"][3]["policy_relaxations"], 1)
             self.assertEqual(st["python"][3]["policy_relaxations"], 1)
 
+    def test_w1a_git_files_hook_paths_soft_ngram_bm25f_and_simhash_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "w1a-repo"
+            repo.mkdir(parents=True)
+            _run_git(repo, "init", "-q")
+            _run_git(repo, "config", "user.email", "ci@example.com")
+            _run_git(repo, "config", "user.name", "CI Bot")
+
+            (repo / "src").mkdir()
+            (repo / "pkg").mkdir()
+            (repo / "src" / "async_cache.py").write_text("v = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Add global mutex lock around async cache"',
+                "-m",
+                "Deadlock under burst load.",
+            )
+
+            (repo / "src" / "async_cache.py").write_text("v = 2\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Rollback "Add global mutex lock around async cache"',
+                "-m",
+                "Second deadlock incident.",
+            )
+
+            (repo / "src" / "wal_flush.rs").write_text("fn f() {}\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Disable fsync during WAL batch flush"',
+                "-m",
+                "Corrupted trailing journal frames after power loss.",
+            )
+
+            (repo / "src" / "rate_rwlock.rs").write_text("fn r() {}\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Use single rwlock token bucket for API rate limiter"',
+                "-m",
+                "Writer starvation froze burst throttling.",
+            )
+
+            (repo / "src" / "mod.rs").write_text("pub fn m() {}\n", encoding="utf-8")
+            (repo / "pkg" / "__init__.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Split package module entrypoints"',
+                "-m",
+                "Circular startup import failure.",
+            )
+
+            for i in range(12):
+                (repo / "src" / f"q{i:02d}.py").write_text(f"v={i}\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Bounded queue backpressure"',
+                "-m",
+                "Exhausted memory without backpressure limits.",
+            )
+
+            (repo / "src" / "postmortem.py").write_text("v = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            long_pm = "During burst traffic adding a global cache mutex lock caused severe deadlock stalls. " + (
+                "global cache mutex lock deadlock contention regression " * 14
+            )
+            _run_git(
+                repo,
+                "commit",
+                "-q",
+                "-m",
+                'Revert "Postmortem service throughput latency analysis"',
+                "-m",
+                long_pm,
+            )
+
+            for i in range(5):
+                (repo / "src" / f"extra{i}.py").write_text(f"e={i}\n", encoding="utf-8")
+                _run_git(repo, "add", ".")
+                _run_git(
+                    repo,
+                    "commit",
+                    "-q",
+                    "-m",
+                    f'Revert "Separate feature toggle number {i} flag"',
+                    "-m",
+                    f"Unrelated issue {i}.",
+                )
+
+            ws = {"rust": root / "ws_rust", "python": root / "ws_python"}
+            r = self._run_both(lambda e: ["--dir", str(ws[e]), "init", "--json"])
+            self.assertEqual(r["rust"][0], 0)
+
+            sg = self._run_both(lambda e: ["--dir", str(ws[e]), "seed-git", "--project", "app", "--repo", str(repo), "--json"])
+            self.assertEqual(sg["rust"][0], 0)
+            self.assertEqual(sg["rust"][3], sg["python"][3])
+            self.assertEqual(sg["rust"][3]["inserted"], 12)
+            bp_item = next(it for it in sg["rust"][3]["items"] if "backpressure" in it["title"])
+            self.assertEqual(len(bp_item["files"]), 10)
+
+            sg_lib = self._run_both(lambda e: ["--dir", str(ws[e]), "seed-git", "--project", "lib", "--repo", str(repo), "--json"])
+            self.assertEqual(sg_lib["rust"][0], 0)
+            self.assertEqual(sg_lib["rust"][3]["inserted"], 12)
+
+            for eng in ("rust", "python"):
+                conn = sqlite3.connect(str(ws[eng] / "wipgate.sqlite"))
+                try:
+                    cids = [
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT DISTINCT cluster_id FROM seeded_dead_ends "
+                            " WHERE project = 'app' AND title LIKE '%async cache%'"
+                        ).fetchall()
+                    ]
+                    self.assertEqual(len(cids), 1)
+                    cnt_refs = conn.execute(
+                        "SELECT COUNT(DISTINCT source_ref) FROM seeded_dead_ends "
+                        " WHERE project = 'app' AND title LIKE '%async cache%'"
+                    ).fetchone()[0]
+                    self.assertEqual(cnt_refs, 2)
+                    lib_cids = [
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT DISTINCT cluster_id FROM seeded_dead_ends "
+                            " WHERE project = 'lib' AND title LIKE '%async cache%'"
+                        ).fetchall()
+                    ]
+                    self.assertEqual(len(lib_cids), 1)
+                    self.assertNotEqual(cids[0], lib_cids[0])
+                finally:
+                    conn.close()
+
+            for idx, q in enumerate((
+                "should we add back-pressure to the queue?",
+                "disable fdatasync during wal batch flush",
+                "use rw_lock for token bucket rate limiter",
+                "add global mutex lock around async cache",
+            )):
+                res = self._run_both(lambda e, q=q, idx=idx: [
+                    "--dir", str(ws[e]), "hint", "--project", "app", "--query", q,
+                    "--conv-id", f"par-pos-{idx}", "--dry-run", "--json",
+                ])
+                self.assertEqual(res["rust"][0], 0)
+                self.assertEqual(res["rust"][3], res["python"][3])
+                self.assertTrue(res["rust"][3]["emit"], f"missed: {q}")
+                self.assertEqual(res["rust"][3]["priority"], 0)
+                if "async cache" in q:
+                    self.assertIn("(+1 related)", res["rust"][3]["line"])
+                    self.assertNotIn("Postmortem", res["rust"][3]["line"])
+
+            sk_res = self._run_both(lambda e: [
+                "--dir", str(ws[e]), "hint", "--project", "app",
+                "--query", "add global mutex lock around async cache",
+                "--conv-id", "par-sk", "--lang", "sk", "--dry-run", "--json",
+            ])
+            self.assertEqual(sk_res["rust"][0], 0)
+            self.assertEqual(sk_res["rust"][3], sk_res["python"][3])
+            self.assertIn("(+1 súvisiaca)", sk_res["rust"][3]["line"])
+
+            for payload in (
+                {"session_id": "hp1", "cwd": str(repo), "file_path": "src/async_cache.py", "prompt": "clean up"},
+                {"session_id": "hp2", "cwd": str(repo), "tool_input": {"file_path": str(repo / "src" / "async_cache.py")}, "prompt": "edit"},
+                {"session_id": "hp3", "cwd": str(repo), "tool_input": {"path": "/external/src/async_cache.py"}, "prompt": "edit"},
+                {"session_id": "hp4", "cwd": str(repo), "files": ["src/async_cache.py"], "prompt": "check"},
+                {"session_id": "hp5", "cwd": str(repo), "path": "src/async_cache.py"},
+                {"session_id": "hp6", "cwd": str(repo), "prompt": "please refactor src/async_cache.py"},
+            ):
+                hr = self._run_both(
+                    lambda e: ["--dir", str(ws[e]), "hook", "--project", "app", "--format", "claude-code", "--dry-run"],
+                    stdin_data=json.dumps(payload),
+                )
+                self.assertEqual(hr["rust"][0], 0)
+                self.assertEqual(hr["rust"][3], hr["python"][3])
+                ctx = hr["rust"][3]["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("async cache", ctx)
+                self.assertIn("(+1 related)", ctx)
+
+            for neg_payload in (
+                {"session_id": "hn1", "cwd": str(repo), "prompt": "clean mod.rs and __init__.py"},
+                {"session_id": "hn2", "cwd": str(repo), "file_path": "mod.rs", "prompt": "clean"},
+                {"session_id": "hn3", "cwd": str(repo), "file_path": "/other/dir/mod.rs", "prompt": "clean"},
+            ):
+                hr = self._run_both(
+                    lambda e: ["--dir", str(ws[e]), "hook", "--project", "app", "--format", "claude-code", "--dry-run"],
+                    stdin_data=json.dumps(neg_payload),
+                )
+                self.assertEqual(hr["rust"][0], 0)
+                self.assertEqual(hr["rust"][3], {})
+                self.assertEqual(hr["python"][3], {})
+
+            leg_ws = {"rust": root / "leg_rust", "python": root / "leg_python"}
+            self._run_both(lambda e: ["--dir", str(leg_ws[e]), "init", "--json"])
+            for eng in ("rust", "python"):
+                conn = sqlite3.connect(str(leg_ws[eng] / "wipgate.sqlite"))
+                try:
+                    with conn:
+                        conn.executescript(
+                            """
+                            DROP TABLE seeded_dead_ends;
+                            CREATE TABLE seeded_dead_ends (
+                              id TEXT PRIMARY KEY,
+                              project TEXT NOT NULL,
+                              source_kind TEXT NOT NULL CHECK(source_kind IN ('git_revert','markdown','manual')),
+                              source_ref TEXT NOT NULL,
+                              title TEXT NOT NULL,
+                              reason TEXT NOT NULL,
+                              keywords_json TEXT NOT NULL CHECK(json_valid(keywords_json)),
+                              created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                              UNIQUE(project, source_kind, source_ref)
+                            );
+                            INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json)
+                            VALUES('SDE-OLD1', 'app', 'git_revert', 'oldsha1', 'Old revert', 'Old reason', '["old"]');
+                            """
+                        )
+                finally:
+                    conn.close()
+            mig_res = self._run_both(lambda e: ["--dir", str(leg_ws[e]), "init", "--json"])
+            self.assertEqual(mig_res["rust"][0], 0)
+            sig_r = _schema_signature(leg_ws["rust"] / "wipgate.sqlite")
+            sig_p = _schema_signature(leg_ws["python"] / "wipgate.sqlite")
+            self.assertEqual(sig_r, sig_p)
+            self.assertEqual(sum(1 for t, _ in sig_r if t == "table"), 12)
+            self.assertEqual(sum(1 for t, _ in sig_r if t == "trigger"), 13)
+            self.assertEqual(sum(1 for t, _ in sig_r if t == "index"), 8)
+
+    def test_kdpp_duplicate_source_refs_twins_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = {"rust": root / "ws_rust", "python": root / "ws_python"}
+            cfg_file = root / "cfg.json"
+            cfg_file.write_text(json.dumps({
+                "projects": ["alpha", "beta", "gamma", "delta", "infra"],
+                "meta_project": "infra",
+                "blocked_projects": ["meta", "theories"],
+                "allowed_repos": [],
+                "wip_cap": 3,
+                "meta_wip_cap": 1,
+                "ttl_days": 14,
+                "stale_warn_days": 7,
+                "hint_cooldown_hours": 6,
+                "require_independent_verifier": False,
+                "language": "en",
+            }), encoding="utf-8")
+            r = self._run_both(lambda e: ["--dir", str(ws[e]), "init", "--config", str(cfg_file), "--json"])
+            self.assertEqual(r["rust"][0], 0)
+
+            recipes_doc = {
+                "recipes": [
+                    {
+                        "id": "RCP-A-05",
+                        "project": "alpha",
+                        "title": "Kiefer-Wolfowitz NPMLE for short panels",
+                        "summary": "Empirical Bayes variance shrinkage across cohorts",
+                        "keywords": ["npmle", "shrinkage", "conformal", "bayes"],
+                        "source_refs": ["REF-094-A", "REF-147"],
+                        "novelty": 4,
+                        "spike_30m": "15m EM check",
+                        "status": "ready",
+                    },
+                    {
+                        "id": "RCP-B-04",
+                        "project": "beta",
+                        "title": "Kiefer-Wolfowitz NPMLE shrinkage for sparse buckets",
+                        "summary": "Stabilize small-sample variance on low counts",
+                        "keywords": ["npmle", "shrinkage", "conformal", "buckets"],
+                        "source_refs": ["REF-147", "ref-094-a"],
+                        "novelty": 4,
+                        "spike_30m": "20m cohort shrinkage check",
+                        "status": "ready",
+                    },
+                    {
+                        "id": "RCP-A-CLONE",
+                        "project": "alpha",
+                        "title": "Kiefer-Wolfowitz NPMLE for short panels",
+                        "summary": "Empirical Bayes variance shrinkage across cohorts",
+                        "keywords": ["npmle", "shrinkage", "conformal", "bayes"],
+                        "source_refs": ["REF-094-A", "REF-147"],
+                        "novelty": 4,
+                        "spike_30m": "15m EM check",
+                        "status": "ready",
+                    },
+                    {
+                        "id": "RCP-C-01",
+                        "project": "gamma",
+                        "title": "Mondrian conformal band for cold starts",
+                        "summary": "Per-bucket coverage guarantee with drift reset",
+                        "keywords": ["conformal", "mondrian", "drift"],
+                        "source_refs": ["REF-042", "REF-147"],
+                        "novelty": 6,
+                        "spike_30m": "25m cross-val test",
+                        "status": "ready",
+                    },
+                    {
+                        "id": "RCP-A-09",
+                        "project": "alpha",
+                        "title": "Kernelised Bregman distribution audit",
+                        "summary": "Compare full predictive distributions without point bias",
+                        "keywords": ["conformal", "kfbd", "bregman"],
+                        "source_refs": ["REF-227", "REF-169"],
+                        "novelty": 4,
+                        "spike_30m": "20m jackknife check",
+                        "status": "ready",
+                    },
+                    {
+                        "id": "RCP-D-02",
+                        "project": "delta",
+                        "title": "Calibrated compaction stop gate",
+                        "summary": "Measure information loss before dropping raw span",
+                        "keywords": ["conformal", "compaction", "loss"],
+                        "source_refs": ["REF-047-B", "REF-147"],
+                        "novelty": 5,
+                        "spike_30m": "25m 50q eval",
+                        "status": "ready",
+                    },
+                ]
+            }
+            for eng in ("rust", "python"):
+                (ws[eng] / "recipes.json").write_text(json.dumps(recipes_doc), encoding="utf-8")
+
+            cases = [
+                (["recipes", "match", "--query", "npmle shrinkage conformal", "--limit", "3", "--json"], "cross top-3"),
+                (["recipes", "match", "--project", "alpha", "--query", "npmle conformal", "--limit", "3", "--json"], "in-project top-3"),
+                (["recipes", "match", "--project", "alpha", "--query", "npmle conformal", "--limit", "10", "--json"], "in-project limit 10"),
+                (["recipes", "match", "--query", "bayes buckets", "--limit", "3", "--json"], "2-match recall"),
+                (["recipes", "list", "--limit", "3", "--json"], "list top-3"),
+                (["recipes", "list", "--limit", "10", "--json"], "list limit 10"),
+                (["collide", "--project", "alpha", "--mode", "recipes", "--query", "npmle conformal", "--limit", "3", "--json"], "collide top-3"),
+            ]
+            for extra_args, label in cases:
+                res = self._run_both(lambda e, ea=extra_args: ["--dir", str(ws[e]), *ea])
+                self.assertEqual(res["rust"][0], 0, label)
+                self.assertEqual(res["rust"][3], res["python"][3], f"parity mismatch for {label}")
+
+            cross_res = self._run_both(
+                lambda e: ["--dir", str(ws[e]), "recipes", "match", "--query", "npmle shrinkage conformal", "--limit", "3", "--json"]
+            )
+            cross_items = cross_res["rust"][3]["recipes"]
+            self.assertEqual(len(cross_items), 3)
+            self.assertEqual(cross_items[0]["id"], "RCP-A-05")
+            cross_ids = [x["id"] for x in cross_items]
+            self.assertNotIn("RCP-B-04", cross_ids)
+            self.assertNotIn("RCP-A-CLONE", cross_ids)
+            ref_sets = {
+                tuple(sorted({s.strip().lower() for s in x["source_refs"] if s.strip()}))
+                for x in cross_items
+            }
+            self.assertEqual(len(ref_sets), 3)
+
+            in_res = self._run_both(
+                lambda e: ["--dir", str(ws[e]), "recipes", "match", "--project", "alpha", "--query", "npmle conformal", "--limit", "3", "--json"]
+            )
+            self.assertEqual([x["id"] for x in in_res["rust"][3]["recipes"]], ["RCP-A-05", "RCP-A-09"])
+
+            h_res = self._run_both(
+                lambda e: [
+                    "--dir", str(ws[e]), "hint", "--project", "alpha",
+                    "--query", "npmle shrinkage conformal", "--conv-id", "kdpp-h1", "--dry-run", "--json",
+                ]
+            )
+            self.assertEqual(h_res["rust"][0], 0)
+            self.assertEqual(h_res["rust"][3], h_res["python"][3])
+            self.assertEqual(h_res["rust"][3]["item_key"], "recipe:RCP-A-05")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,11 +2,13 @@ use crate::config;
 use crate::error::{Error, Result};
 use crate::schema;
 use crate::scrub::{
-    extract_keywords, has_word_signal, sanitize_text, scrub_secrets, sha256_hex, single_line_trunc,
+    compute_title_simhash, extract_keywords, hamming_distance, has_word_signal,
+    normalize_repo_rel_path, sanitize_text, scrub_secrets, sha256_hex, single_line_trunc,
     split_frontmatter,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -166,6 +168,100 @@ fn pick_git_reason(subject: &str, body: &str) -> String {
     }
 }
 
+fn parse_git_log_z_records(raw: &str) -> Vec<(String, String, String, Vec<String>)> {
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < parts.len() {
+        if parts[i].is_empty() {
+            i += 1;
+            continue;
+        }
+        let sha = parts[i].trim().to_string();
+        let subject = parts[i + 1].trim().to_string();
+        let body = parts[i + 2].trim().to_string();
+        i += 3;
+        let mut files = Vec::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut first_file = true;
+        while i < parts.len() && !parts[i].is_empty() {
+            let mut fp = parts[i];
+            if first_file {
+                fp = fp.strip_prefix('\n').unwrap_or(fp);
+                first_file = false;
+            }
+            let norm = normalize_repo_rel_path(fp);
+            if !norm.is_empty() && files.len() < 10 && seen_files.insert(norm.clone()) {
+                files.push(norm);
+            }
+            i += 1;
+        }
+        if i < parts.len() && parts[i].is_empty() {
+            i += 1;
+        }
+        if (7..=40).contains(&sha.len())
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !subject.is_empty()
+        {
+            out.push((sha, subject, body, files));
+        }
+    }
+    out
+}
+
+fn load_project_clusters(conn: &Connection, proj: &str) -> Result<Vec<(String, u64, String)>> {
+    let mut known = Vec::new();
+    let cols = schema::table_columns(conn, "seeded_dead_ends")?;
+    let has_sh = cols.contains("simhash");
+    let has_cid = cols.contains("cluster_id");
+    let sql = match (has_sh, has_cid) {
+        (true, true) => {
+            "SELECT id, title, simhash, cluster_id FROM seeded_dead_ends WHERE project = ?1 ORDER BY id ASC"
+        }
+        _ => "SELECT id, title, '', '' FROM seeded_dead_ends WHERE project = ?1 ORDER BY id ASC",
+    };
+    let mut st = conn.prepare(sql)?;
+    let rows = st.query_map([proj], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, title, sh_hex, cid) = row?;
+        let sh = if sh_hex.len() == 16 {
+            u64::from_str_radix(&sh_hex, 16).unwrap_or_else(|_| compute_title_simhash(&title))
+        } else {
+            compute_title_simhash(&title)
+        };
+        let eff_cid = if cid.trim().is_empty() {
+            id.clone()
+        } else {
+            cid
+        };
+        known.push((id, sh, eff_cid));
+    }
+    Ok(known)
+}
+
+fn assign_cluster(known: &[(String, u64, String)], self_id: &str, sh: u64) -> String {
+    let mut best: Option<(u32, &str, &str)> = None;
+    for (eid, esh, ecid) in known {
+        let dist = hamming_distance(sh, *esh);
+        if dist <= 10 {
+            let cand = (dist, ecid.as_str(), eid.as_str());
+            let better = best.map(|b| cand < b).unwrap_or(true);
+            if better {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(_, cid, _)| cid.to_string())
+        .unwrap_or_else(|| self_id.to_string())
+}
+
 pub fn seed_git(dir: &Path, project: &str, repo_raw: &str, limit: i64) -> Result<Value> {
     let dbp = require_db(dir)?;
     let proj = config::validate_project_name(project, "--project")?;
@@ -179,9 +275,9 @@ pub fn seed_git(dir: &Path, project: &str, repo_raw: &str, limit: i64) -> Result
     cmd.args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(&canon_repo)
-        .args(["log", "-z", "-n"])
+        .args(["log", "-z", "--name-only", "-n"])
         .arg(lim.to_string())
-        .arg("--pretty=format:%H%n%s%n%b");
+        .arg("--pretty=format:%H%x00%s%x00%b%x00");
     let (status, stdout, stderr) =
         run_cmd_bounded(&mut cmd, Duration::from_secs(10), MAX_GIT_STDOUT_BYTES)?;
     if !status.success() {
@@ -200,51 +296,44 @@ pub fn seed_git(dir: &Path, project: &str, repo_raw: &str, limit: i64) -> Result
             params![canon_repo_str, proj, now],
         )?;
     }
+    let mut known_clusters = load_project_clusters(&tx, &proj)?;
     let mut scanned = 0usize;
     let mut matched = 0usize;
     let mut inserted = 0usize;
     let mut items = Vec::new();
-    for raw_rec in raw.split('\0') {
-        let rec = raw_rec.trim_start_matches(['\r', '\n']);
-        if rec.is_empty() {
-            continue;
-        }
-        let mut lines = rec.splitn(3, '\n');
-        let sha = lines.next().unwrap_or("").trim();
-        let subject = lines.next().unwrap_or("").trim();
-        let body = lines.next().unwrap_or("").trim();
-        if !(7..=40).contains(&sha.len())
-            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-            || subject.is_empty()
-        {
-            continue;
-        }
+    for (sha, subject, body, files) in parse_git_log_z_records(&raw) {
         scanned += 1;
         let hay = sanitize_text(&format!("{subject}\n{body}")).to_ascii_lowercase();
         if !GIT_SIGNALS.iter().any(|sig| has_word_signal(&hay, sig)) {
             continue;
         }
         matched += 1;
-        let id = sde_id(&proj, "git_revert", sha);
-        let title = single_line_trunc(&scrub_secrets(subject), 160);
-        let reason = pick_git_reason(subject, body);
+        let id = sde_id(&proj, "git_revert", &sha);
+        let title = single_line_trunc(&scrub_secrets(&subject), 160);
+        let reason = pick_git_reason(&subject, &body);
         let kws = extract_keywords(&title, 12);
         let kw_json = serde_json::to_string(&kws)?;
+        let files_json = serde_json::to_string(&files)?;
+        let sh = compute_title_simhash(&title);
+        let sh_hex = format!("{sh:016x}");
+        let cluster_id = assign_cluster(&known_clusters, &id, sh);
         let n = tx.execute(
             "INSERT OR IGNORE INTO seeded_dead_ends(
-               id, project, source_kind, source_ref, title, reason, keywords_json, created_at
-             ) VALUES(?1, ?2, 'git_revert', ?3, ?4, ?5, ?6, ?7)",
-            params![id, proj, sha, title, reason, kw_json, now],
+               id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id, created_at
+             ) VALUES(?1, ?2, 'git_revert', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, proj, sha, title, reason, kw_json, files_json, sh_hex, cluster_id, now],
         )?;
         if n > 0 {
             inserted += 1;
+            known_clusters.push((id.clone(), sh, cluster_id));
         }
         items.push(json!({
             "id": id,
             "source_ref": sha,
             "title": title,
             "reason": reason,
-            "keywords": kws
+            "keywords": kws,
+            "files": files
         }));
     }
     tx.commit()?;
@@ -381,6 +470,7 @@ pub fn seed_markdown(dir: &Path, project: &str, scan_dir_raw: &str, limit: i64) 
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = schema::now_iso(&tx)?;
+    let mut known_clusters = load_project_clusters(&tx, &proj)?;
     let mut scanned = 0usize;
     let mut matched = 0usize;
     let mut inserted = 0usize;
@@ -406,14 +496,18 @@ pub fn seed_markdown(dir: &Path, project: &str, scan_dir_raw: &str, limit: i64) 
         let reason = extract_md_reason(fm.body, &title);
         let kws = extract_keywords(&title, 12);
         let kw_json = serde_json::to_string(&kws)?;
+        let sh = compute_title_simhash(&title);
+        let sh_hex = format!("{sh:016x}");
+        let cluster_id = assign_cluster(&known_clusters, &id, sh);
         let n = tx.execute(
             "INSERT OR IGNORE INTO seeded_dead_ends(
-               id, project, source_kind, source_ref, title, reason, keywords_json, created_at
-             ) VALUES(?1, ?2, 'markdown', ?3, ?4, ?5, ?6, ?7)",
-            params![id, proj, rel, title, reason, kw_json, now],
+               id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id, created_at
+             ) VALUES(?1, ?2, 'markdown', ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9)",
+            params![id, proj, rel, title, reason, kw_json, sh_hex, cluster_id, now],
         )?;
         if n > 0 {
             inserted += 1;
+            known_clusters.push((id.clone(), sh, cluster_id));
         }
         items.push(json!({
             "id": id,
@@ -466,5 +560,24 @@ mod tests {
         assert!(fm.is_dead_end);
         assert!(!fm.is_wipgate_generated);
         assert_eq!(extract_md_title(fm.body, "fallback.md"), "Title CRLF");
+    }
+
+    #[test]
+    fn parse_git_log_z_records_handles_empty_commits_spoofed_body_and_cap_ten() {
+        let sha1 = "a".repeat(40);
+        let sha2 = "b".repeat(40);
+        let sha3 = "c".repeat(40);
+        let files_12: Vec<String> = (0..12).map(|i| format!("src/f{i:02}.rs")).collect();
+        let raw = format!(
+            "{sha1}\0empty commit\0\0\0{sha2}\0Revert multi\0===WG_FILES===\nfake.rs\n\0\n{}\0\0{sha3}\0Revert last\0reason\0\nsrc/last.py\0",
+            files_12.join("\0")
+        );
+        let recs = parse_git_log_z_records(&raw);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].3, Vec::<String>::new());
+        assert_eq!(recs[1].3.len(), 10);
+        assert_eq!(recs[1].3[0], "src/f00.rs");
+        assert_eq!(recs[1].3[9], "src/f09.rs");
+        assert_eq!(recs[2].3, vec!["src/last.py"]);
     }
 }

@@ -149,6 +149,9 @@ CREATE TABLE IF NOT EXISTS seeded_dead_ends (
   title TEXT NOT NULL,
   reason TEXT NOT NULL,
   keywords_json TEXT NOT NULL CHECK(json_valid(keywords_json)),
+  files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(files_json)),
+  simhash TEXT NOT NULL DEFAULT '',
+  cluster_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   UNIQUE(project, source_kind, source_ref)
 );
@@ -527,7 +530,7 @@ pub fn table_exists(conn: &Connection, name: &str) -> bool {
     .is_some()
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+pub fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
     let mut cols = HashSet::new();
     let sql = format!("PRAGMA table_info({table})");
     let mut st = conn.prepare(&sql)?;
@@ -730,6 +733,22 @@ pub fn migrate_schema(conn: &mut Connection) -> Result<()> {
         if !promo_cols.contains("body_sha256") {
             conn.execute_batch(
                 "ALTER TABLE promotions ADD COLUMN body_sha256 TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let sde_cols = table_columns(conn, "seeded_dead_ends")?;
+        if !sde_cols.contains("files_json") {
+            conn.execute_batch(
+                "ALTER TABLE seeded_dead_ends ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(files_json));",
+            )?;
+        }
+        if !sde_cols.contains("simhash") {
+            conn.execute_batch(
+                "ALTER TABLE seeded_dead_ends ADD COLUMN simhash TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !sde_cols.contains("cluster_id") {
+            conn.execute_batch(
+                "ALTER TABLE seeded_dead_ends ADD COLUMN cluster_id TEXT NOT NULL DEFAULT '';",
             )?;
         }
         conn.execute_batch(TRIGGERS_SQL)?;
@@ -1173,6 +1192,57 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(triggers, 13);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_seeded_dead_ends_preserving_schema_counts() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE seeded_dead_ends (
+               id TEXT PRIMARY KEY,
+               project TEXT NOT NULL,
+               source_kind TEXT NOT NULL CHECK(source_kind IN ('git_revert','markdown','manual')),
+               source_ref TEXT NOT NULL,
+               title TEXT NOT NULL,
+               reason TEXT NOT NULL,
+               keywords_json TEXT NOT NULL CHECK(json_valid(keywords_json)),
+               created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+               UNIQUE(project, source_kind, source_ref)
+             );
+             INSERT INTO seeded_dead_ends(id, project, source_kind, source_ref, title, reason, keywords_json)
+             VALUES('SDE-1', 'app', 'git_revert', 'deadbeef', 'Old revert', 'Old reason', '[\"old\"]');",
+        )?;
+        migrate_schema(&mut conn)?;
+        migrate_schema(&mut conn)?;
+        let cols = table_columns(&conn, "seeded_dead_ends")?;
+        assert!(cols.contains("files_json"));
+        assert!(cols.contains("simhash"));
+        assert!(cols.contains("cluster_id"));
+        let files_val: String = conn.query_row(
+            "SELECT files_json FROM seeded_dead_ends WHERE id='SDE-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(files_val, "[]");
+        let tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let triggers: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'",
+            [],
+            |r| r.get(0),
+        )?;
+        let indexes: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(tables, 12);
+        assert_eq!(triggers, 13);
+        assert_eq!(indexes, 8);
         Ok(())
     }
 }

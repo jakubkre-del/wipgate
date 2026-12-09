@@ -1478,3 +1478,237 @@ fn sanitization_blinding_firewall_delimiter_spoofing_and_cli_edge_cases() {
     assert!(reason_json.status.success());
     assert!(String::from_utf8_lossy(&reason_json.stdout).contains("\"status\": \"dropped\""));
 }
+
+#[test]
+fn seed_git_files_hook_path_bm25f_soft_ngram_and_simhash_cluster_e2e() {
+    let bin = env!("CARGO_BIN_EXE_wipgate");
+    let tmp = TempDir::new("w1a-e2e");
+    let work = tmp.path().join("state");
+    let repo = tmp.path().join("service-repo");
+    let _ = make_git_repo(&repo, "README.md", "# Service\n");
+
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("pkg")).expect("mkdir pkg");
+    fs::write(repo.join("src").join("async_cache.py"), "def f(): return 1\n").expect("w1");
+    git_ok(&repo, &["add", "."]);
+    git_ok(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Revert \"Global mutex lock around async cache\"",
+            "-m",
+            "Caused p99 latency spikes under burst load.",
+        ],
+    );
+
+    fs::write(repo.join("src").join("mod.rs"), "pub fn m() {}\n").expect("w2");
+    fs::write(repo.join("pkg").join("__init__.py"), "x = 1\n").expect("w3");
+    git_ok(&repo, &["add", "."]);
+    git_ok(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Revert \"Split package module entrypoints\"",
+            "-m",
+            "Circular import failure on startup.",
+        ],
+    );
+
+    for i in 0..12 {
+        fs::write(repo.join("src").join(format!("m{i:02}.py")), format!("x={i}\n")).expect("wm");
+    }
+    git_ok(&repo, &["add", "."]);
+    git_ok(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Revert \"Bounded queue backpressure\"",
+            "-m",
+            "Memory exhaustion without backpressure limits.",
+        ],
+    );
+
+    fs::write(repo.join("src").join("async_cache.py"), "def f(): return 2\n").expect("w4");
+    git_ok(&repo, &["add", "."]);
+    git_ok(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "Rollback \"Global mutex lock around async cache\"",
+            "-m",
+            "Duplicate attempt caused same deadlock.",
+        ],
+    );
+
+    ops::init(&work, None).expect("init");
+    let sg = Command::new(bin)
+        .args([
+            "--dir",
+            &work.to_string_lossy(),
+            "--json",
+            "seed-git",
+            "--project",
+            "app",
+            "--repo",
+            &repo.to_string_lossy(),
+        ])
+        .output()
+        .expect("seed-git");
+    assert!(sg.status.success());
+    let sgj: Value = serde_json::from_slice(&sg.stdout).expect("sg json");
+    assert_eq!(sgj["inserted"], json!(4));
+    let items = sgj["items"].as_array().expect("items");
+    let bp_item = items
+        .iter()
+        .find(|it| it["title"].as_str().unwrap_or("").contains("backpressure"))
+        .expect("bp item");
+    assert_eq!(bp_item["files"].as_array().expect("files").len(), 10);
+
+    let run_hook = |payload: Value| -> String {
+        let mut child = Command::new(bin)
+            .args([
+                "--dir",
+                &work.to_string_lossy(),
+                "hook",
+                "--format",
+                "claude-code",
+                "--dry-run",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("write");
+        let out = child.wait_with_output().expect("wait");
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let file_hit = run_hook(json!({
+        "session_id": "e2e-file-1",
+        "cwd": repo.to_string_lossy(),
+        "tool_input": {"file_path": repo.join("src").join("async_cache.py").to_string_lossy()},
+        "prompt": "clean this up"
+    }));
+    assert!(file_hit.contains("(+1 related)"));
+    assert!(file_hit.contains("async cache"));
+
+    let prompt_file_hit = run_hook(json!({
+        "session_id": "e2e-file-2",
+        "cwd": repo.to_string_lossy(),
+        "prompt": "please inspect src/async_cache.py"
+    }));
+    assert!(prompt_file_hit.contains("async cache"));
+
+    let generic_bare = run_hook(json!({
+        "session_id": "e2e-file-neg",
+        "cwd": repo.to_string_lossy(),
+        "prompt": "refactor mod.rs and __init__.py"
+    }));
+    assert_eq!(generic_bare, "{}\n");
+
+    let bp_hit = run_hook(json!({
+        "session_id": "e2e-bp",
+        "cwd": repo.to_string_lossy(),
+        "prompt": "should we add back-pressure to the queue?"
+    }));
+    assert!(bp_hit.contains("Bounded queue backpressure"));
+}
+
+#[test]
+fn hook_eval_in_process_p50_under_one_ms_on_30_reverts() {
+    let tmp = TempDir::new("w1a-microbench");
+    let work = tmp.path().join("state");
+    ops::init(&work, None).expect("init");
+    let cfg = config::load_config(&work).expect("cfg");
+    let conn = Connection::open(config::db_path(&work)).expect("open db");
+    let mut mem = Connection::open_in_memory().expect("open mem");
+    wipgate::schema::migrate_schema(&mut mem).expect("migrate mem");
+    for i in 0..30 {
+        let title = format!("Revert \"Subsystem feature number {i} global mutex async cache\"");
+        let reason = format!("Caused burst latency regression and deadlock contention {i}");
+        let kws = serde_json::to_string(&wipgate::scrub::extract_keywords(&title, 12)).expect("kw");
+        let sh = format!("{:016x}", wipgate::scrub::compute_title_simhash(&title));
+        let id = format!("SDE-MB-{i:02}");
+        conn.execute(
+            "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+             VALUES(?1,'app','git_revert',?2,?3,?4,?5,'[\"src/async_cache.py\"]',?6,?1)",
+            rusqlite::params![id, format!("sha{i:04}"), title, reason, kws, sh],
+        )
+        .expect("insert revert");
+        mem.execute(
+            "INSERT INTO seeded_dead_ends(id,project,source_kind,source_ref,title,reason,keywords_json,files_json,simhash,cluster_id)
+             VALUES(?1,'app','git_revert',?2,?3,?4,?5,'[\"src/async_cache.py\"]',?6,?1)",
+            rusqlite::params![id, format!("sha{i:04}"), title, reason, kws, sh],
+        )
+        .expect("insert mem revert");
+    }
+    drop(conn);
+
+    let payload = json!({
+        "session_id": "mb-sess",
+        "prompt": "format jwt expiration timestamp in audit report"
+    })
+    .to_string();
+    assert_eq!(
+        ops::hook_eval_on_conn(&work, &mem, &cfg, &payload, Some("app"), "claude-code", Some("en")),
+        "{}\n"
+    );
+    assert_eq!(
+        ops::hook_eval(&work, &payload, Some("app"), "claude-code", Some("en"), true),
+        "{}\n"
+    );
+
+    let mut mem_samples_us = Vec::with_capacity(100);
+    let mut disk_samples_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let out_m = ops::hook_eval_on_conn(
+            &work,
+            &mem,
+            &cfg,
+            &payload,
+            Some("app"),
+            "claude-code",
+            Some("en"),
+        );
+        let um = t0.elapsed().as_nanos() as f64 / 1000.0;
+        assert_eq!(out_m, "{}\n");
+        mem_samples_us.push(um);
+
+        let t1 = Instant::now();
+        let out_d = ops::hook_eval(&work, &payload, Some("app"), "claude-code", Some("en"), true);
+        let ud = t1.elapsed().as_nanos() as f64 / 1000.0;
+        assert_eq!(out_d, "{}\n");
+        disk_samples_us.push(ud);
+    }
+    mem_samples_us.sort_by(|a, b| a.total_cmp(b));
+    disk_samples_us.sort_by(|a, b| a.total_cmp(b));
+    let mem_p50 = mem_samples_us[50];
+    let mem_p95 = mem_samples_us[95];
+    let disk_p50 = disk_samples_us[50];
+    let disk_p95 = disk_samples_us[95];
+    eprintln!(
+        "in-process 30 reverts: mem_p50={mem_p50:.1}us mem_p95={mem_p95:.1}us disk_p50={disk_p50:.1}us disk_p95={disk_p95:.1}us"
+    );
+    if cfg!(not(debug_assertions)) {
+        assert!(mem_p50 < 1000.0, "release mem p50 {mem_p50:.1}us exceeded 1000us");
+    } else {
+        assert!(mem_p50 < 4000.0, "debug mem p50 {mem_p50:.1}us exceeded 4000us");
+    }
+}

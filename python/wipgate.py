@@ -402,6 +402,9 @@ CREATE TABLE IF NOT EXISTS seeded_dead_ends (
   title TEXT NOT NULL,
   reason TEXT NOT NULL,
   keywords_json TEXT NOT NULL CHECK(json_valid(keywords_json)),
+  files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(files_json)),
+  simhash TEXT NOT NULL DEFAULT '',
+  cluster_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   UNIQUE(project, source_kind, source_ref)
 );
@@ -1026,9 +1029,8 @@ def stem_token(tok):
     return _stem_final_e(_stem_mid(tok))
 
 
-def _extract_specific_tokens_ordered(text):
+def _extract_specific_tokens_tf(text):
     out = []
-    seen = set()
     cur = []
 
     def _push():
@@ -1039,9 +1041,7 @@ def _extract_specific_tokens_ordered(text):
         if _is_ascii_digit(raw[0]):
             return
         if raw in TECH_ACRONYMS:
-            if raw not in seen:
-                seen.add(raw)
-                out.append(raw)
+            out.append(raw)
             return
         if len(raw) < 4 or raw in STOPWORDS:
             return
@@ -1049,16 +1049,12 @@ def _extract_specific_tokens_ordered(text):
         if not mid or _is_ascii_digit(mid[0]) or mid in STOPWORDS:
             return
         if mid in TECH_ACRONYMS:
-            if mid not in seen:
-                seen.add(mid)
-                out.append(mid)
+            out.append(mid)
             return
         st = _stem_final_e(mid)
         if len(st) < 4 or st in STOPWORDS or all(_is_ascii_digit(c) for c in st):
             return
-        if st not in seen:
-            seen.add(st)
-            out.append(st)
+        out.append(st)
 
     for ch in (text or ""):
         fc = fold_char(ch)
@@ -1067,6 +1063,234 @@ def _extract_specific_tokens_ordered(text):
         else:
             _push()
     _push()
+    return out
+
+
+def _extract_specific_tokens_ordered(text):
+    out = []
+    seen = set()
+    for tok in _extract_specific_tokens_tf(text):
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def extract_compound_tokens(text):
+    out = []
+    seen = set()
+    cur = []
+    has_sep = False
+
+    def _push():
+        nonlocal has_sep
+        if not cur:
+            has_sep = False
+            return
+        raw = "".join(cur)
+        cur.clear()
+        sep = has_sep
+        has_sep = False
+        if not sep:
+            return
+        joined = "".join(c for c in raw if c not in "-_")
+        if len(joined) < 5 or _is_ascii_digit(joined[0]) or joined in STOPWORDS:
+            return
+        st = stem_token(joined)
+        if len(st) >= 5 and st not in STOPWORDS and not all(_is_ascii_digit(c) for c in st):
+            if st not in seen:
+                seen.add(st)
+                out.append(st)
+
+    for ch in (text or ""):
+        fc = fold_char(ch)
+        if _is_ascii_alnum(fc) or fc in "-_":
+            if fc in "-_":
+                has_sep = True
+            cur.append(fc)
+        else:
+            _push()
+    _push()
+    return out
+
+
+def fnv1a_64_bytes(data):
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x0100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def pack_ngram_hash(data, n):
+    return fnv1a_64_bytes(bytes([n]) + data[:15])
+
+
+def token_ngrams(tok):
+    tb = tok.encode("utf-8")[:32]
+    padded = b"_" + tb + b"_"
+    plen = len(padded)
+    if plen <= 3:
+        raw = [pack_ngram_hash(padded, 3)]
+    else:
+        raw = [pack_ngram_hash(padded[i : i + 3], 3) for i in range(plen - 2)]
+        raw.extend(pack_ngram_hash(padded[j : j + 4], 4) for j in range(plen - 3))
+        if len(raw) > 64:
+            raw = raw[:64]
+    raw.sort()
+    out = []
+    sq = 0
+    i = 0
+    rlen = len(raw)
+    while i < rlen:
+        h = raw[i]
+        c = 1
+        while i + c < rlen and raw[i + c] == h:
+            c += 1
+        sq += c * c
+        out.append((h, c))
+        i += c
+    return out, sq, rlen
+
+
+def ngram_cos_ge_072(a, a_sq, a_rlen, b, b_sq, b_rlen):
+    if a_sq == 0 or b_sq == 0 or a_rlen * 3 < b_rlen or b_rlen * 3 < a_rlen:
+        return None
+    ai = 0
+    bi = 0
+    alen = len(a)
+    blen = len(b)
+    dot = 0
+    while ai < alen and bi < blen:
+        ah = a[ai][0]
+        bh = b[bi][0]
+        if ah < bh:
+            ai += 1
+        elif bh < ah:
+            bi += 1
+        else:
+            dot += a[ai][1] * b[bi][1]
+            ai += 1
+            bi += 1
+    if dot == 0:
+        return None
+    if dot * dot * 10000 >= 5184 * a_sq * b_sq:
+        return dot / math.sqrt(a_sq * b_sq)
+    return None
+
+
+def compute_title_simhash(title):
+    toks = _extract_specific_tokens_ordered(title)
+    if not toks:
+        toks = sorted(tokenize(title))
+    if not toks:
+        return fnv1a_64_bytes(fold_str(title).encode("utf-8"))
+    acc = [0] * 64
+    for t in toks:
+        tb = t.encode("utf-8")
+        h_tok = fnv1a_64_bytes(b"T:" + tb)
+        for bit in range(64):
+            if (h_tok >> bit) & 1:
+                acc[bit] += 2
+            else:
+                acc[bit] -= 2
+        padded = b"_" + tb + b"_"
+        for i in range(max(0, len(padded) - 3)):
+            h_g = fnv1a_64_bytes(b"G:" + padded[i : i + 4])
+            for bit in range(64):
+                if (h_g >> bit) & 1:
+                    acc[bit] += 1
+                else:
+                    acc[bit] -= 1
+    out = 0
+    for bit in range(64):
+        if acc[bit] > 0:
+            out |= 1 << bit
+    return out
+
+
+def hamming_distance(a, b):
+    return bin(a ^ b).count("1")
+
+
+GENERIC_BASENAMES = frozenset((
+    "__init__.py",
+    "cargo.toml",
+    "index.js",
+    "index.jsx",
+    "index.ts",
+    "index.tsx",
+    "lib.rs",
+    "main.rs",
+    "makefile",
+    "mod.rs",
+    "package.json",
+    "pyproject.toml",
+    "readme.md",
+    "setup.py",
+))
+
+
+def is_generic_basename(name):
+    return _ascii_lower((name or "").strip()) in GENERIC_BASENAMES
+
+
+def normalize_repo_rel_path(raw):
+    replaced = (raw or "").strip().replace("\\", "/")
+    parts = []
+    for seg in replaced.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def normalize_path_keep_abs(raw):
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return "", False
+    replaced = trimmed.replace("\\", "/")
+    is_abs = replaced.startswith("/")
+    rel = normalize_repo_rel_path(replaced)
+    if not rel:
+        return "", False
+    if is_abs:
+        return "/" + rel, True
+    return rel, False
+
+
+def _is_valid_path_ext(ext):
+    return 1 <= len(ext) <= 10 and ext[0].isascii() and ext[0].isalpha() and all(_is_ascii_alnum(c) for c in ext)
+
+
+def extract_paths_from_text(text):
+    out = []
+    seen = set()
+    strip_chars = "'\"`()[]{}<>,;:?!"
+    for raw_tok in (text or "").split():
+        tok = raw_tok.strip(strip_chars).rstrip(".")
+        if not tok or tok.startswith("http://") or tok.startswith("https://") or "://" in tok:
+            continue
+        if "/" in tok or "\\" in tok:
+            replaced = tok.replace("\\", "/")
+            segs = [s for s in replaced.split("/") if s and s != "."]
+            if len(segs) >= 2:
+                norm, _ = normalize_path_keep_abs(tok)
+                low = _ascii_lower(norm)
+                if norm and low not in seen:
+                    seen.add(low)
+                    out.append(norm)
+        elif "." in tok:
+            base, ext = tok.rsplit(".", 1)
+            if base and _is_valid_path_ext(ext) and any(c.isascii() and c.isalpha() for c in base):
+                norm = normalize_repo_rel_path(tok)
+                low = _ascii_lower(norm)
+                if norm and not is_generic_basename(low) and low not in seen:
+                    seen.add(low)
+                    out.append(norm)
     return out
 
 
@@ -1665,6 +1889,13 @@ def _migrate_schema(conn):
     promo_cols = _table_columns(conn, "promotions")
     if "body_sha256" not in promo_cols:
         conn.execute("ALTER TABLE promotions ADD COLUMN body_sha256 TEXT NOT NULL DEFAULT ''")
+    sde_cols = _table_columns(conn, "seeded_dead_ends")
+    if "files_json" not in sde_cols:
+        conn.execute("ALTER TABLE seeded_dead_ends ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(files_json))")
+    if "simhash" not in sde_cols:
+        conn.execute("ALTER TABLE seeded_dead_ends ADD COLUMN simhash TEXT NOT NULL DEFAULT ''")
+    if "cluster_id" not in sde_cols:
+        conn.execute("ALTER TABLE seeded_dead_ends ADD COLUMN cluster_id TEXT NOT NULL DEFAULT ''")
     if user_ver < 2:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'"
@@ -2016,28 +2247,148 @@ def _score_recipe(r, q_tokens):
     return score
 
 
-def _match_recipes(base_dir, conn, projects, query, min_score, limit):
-    all_recipes = _load_recipes(base_dir)
-    dismissed = _load_dismissed_ids(conn)
+def _recipe_tokens(r):
+    toks = set()
+    for kw in r["keywords"]:
+        toks.update(tokenize(kw))
+    toks.update(tokenize(r["title"]))
+    toks.update(tokenize(r["title_sk"]))
+    toks.update(tokenize(r["summary"]))
+    toks.update(tokenize(r["summary_sk"]))
+    return toks
+
+
+def _select_recipes_kdpp(recipes, dismissed, projects, query, min_score, limit):
+    if limit <= 0 or not recipes:
+        return []
     q_tokens = tokenize(query) if query else set()
+    has_query = bool(q_tokens)
     if projects is None:
         proj_set = None
     elif isinstance(projects, str):
-        proj_set = {_ascii_lower(projects.strip())}
+        ps = _ascii_lower(projects.strip())
+        proj_set = {ps} if ps else set()
     else:
         proj_set = {_ascii_lower(p.strip()) for p in projects if p and p.strip()}
-    scored = []
-    for r in all_recipes:
+    use_proj = proj_set is None or len(proj_set) != 1
+    cands = []
+    for r in recipes:
         if r["status"] != "ready" or r["id"] in dismissed:
             continue
         if proj_set is not None and _ascii_lower(r["project"]) not in proj_set:
             continue
-        sc = _score_recipe(r, q_tokens) if q_tokens else 0
-        if q_tokens and sc < min_score:
+        sc = _score_recipe(r, q_tokens) if has_query else 0
+        if has_query and sc < min_score:
             continue
-        scored.append((r, sc))
-    scored.sort(key=lambda pair: (-pair[1], -pair[0]["novelty"], pair[0]["id"]))
-    return scored[:limit]
+        cands.append((r, sc))
+    if not cands:
+        return []
+    cands.sort(key=lambda pair: (-pair[1], -pair[0]["novelty"], pair[0]["id"]))
+    n = len(cands)
+    k = min(limit, n)
+    max_score = max(1, max(sc for _, sc in cands))
+    qs = []
+    txt_sets = []
+    ref_sets = []
+    ref_keys = []
+    proj_keys = []
+    norm2s = []
+    for r, sc in cands:
+        norm_sc = (sc / max_score) if has_query else 0.0
+        qs.append(math.exp(2.5 * norm_sc + 0.5 * (r["novelty"] / 10.0)))
+        ts = _recipe_tokens(r)
+        txt_sets.append(ts)
+        rs = {sr.strip().lower() for sr in r["source_refs"] if sr.strip()}
+        ref_sets.append(rs)
+        ref_keys.append(tuple(sorted(rs)))
+        pk = r["project"].strip().lower() if use_proj else ""
+        proj_keys.append(pk)
+        n2 = (0.60 if ts else 0.0) + (0.25 if rs else 0.0) + (0.15 if pk else 0.0)
+        norm2s.append(n2)
+
+    d2 = [q * q for q in qs]
+    c_stride = k - 1 if k > 1 else 0
+    c_mat = [0.0] * (n * c_stride)
+    used = [False] * n
+    selected = []
+    chosen_refs = set()
+
+    for t in range(k):
+        eligible = [i for i in range(n) if not used[i] and d2[i] > 1e-12]
+        if not eligible:
+            break
+        pool = eligible
+        if limit <= 3 and t >= 1:
+            non_dup = [i for i in eligible if not ref_keys[i] or ref_keys[i] not in chosen_refs]
+            if non_dup:
+                pool = non_dup
+        max_d2 = max(d2[i] for i in pool)
+        best = pool[0]
+        for i in pool:
+            if d2[i] >= max_d2 - 1e-12:
+                best = i
+                break
+        selected.append(best)
+        used[best] = True
+        if limit <= 3 and ref_keys[best]:
+            chosen_refs.add(ref_keys[best])
+        if t + 1 == k:
+            break
+        norm = math.sqrt(d2[best])
+        best_off = best * c_stride
+        q_best = qs[best]
+        nb2 = norm2s[best]
+        tb = txt_sets[best]
+        rb = ref_sets[best]
+        pb = proj_keys[best]
+        for i in range(n):
+            if used[i]:
+                continue
+            ni2 = norm2s[i]
+            if nb2 <= 0.0 or ni2 <= 0.0:
+                sim = 0.0
+            else:
+                raw = 0.0
+                ti = txt_sets[i]
+                if tb and ti:
+                    ov = len(tb & ti)
+                    if ov > 0:
+                        raw += 0.60 * ov / math.sqrt(len(tb) * len(ti))
+                ri = ref_sets[i]
+                if rb and ri:
+                    ov = len(rb & ri)
+                    if ov > 0:
+                        raw += 0.25 * ov / math.sqrt(len(rb) * len(ri))
+                if use_proj and pb and pb == proj_keys[i]:
+                    raw += 0.15
+                sim = raw / math.sqrt(nb2 * ni2)
+                if sim > 1.0:
+                    sim = 1.0
+            l_ji = q_best * qs[i] * sim
+            i_off = i * c_stride
+            dot_c = 0.0
+            for s in range(t):
+                dot_c += c_mat[best_off + s] * c_mat[i_off + s]
+            e_i = (l_ji - dot_c) / norm
+            c_mat[i_off + t] = e_i
+            nv = d2[i] - e_i * e_i
+            d2[i] = nv if nv > 0.0 else 0.0
+
+    if limit > 3 and len(selected) < k:
+        for i in range(n):
+            if not used[i]:
+                selected.append(i)
+                used[i] = True
+                if len(selected) == k:
+                    break
+
+    return [(cands[i][0], cands[i][1]) for i in selected]
+
+
+def _match_recipes(base_dir, conn, projects, query, min_score, limit):
+    all_recipes = _load_recipes(base_dir)
+    dismissed = _load_dismissed_ids(conn)
+    return _select_recipes_kdpp(all_recipes, dismissed, projects, query, min_score, limit)
 
 
 def _dismiss_recipe(base_dir, conn, recipe_id):
@@ -2354,6 +2705,80 @@ def _pick_git_reason(subject, body):
     return single_line_trunc(_clean_text(subject), 220)
 
 
+def _parse_git_log_z_records(raw_out):
+    parts = raw_out.split("\x00")
+    out = []
+    i = 0
+    plen = len(parts)
+    while i + 2 < plen:
+        if not parts[i]:
+            i += 1
+            continue
+        sha = parts[i].strip()
+        subject = parts[i + 1].strip()
+        body = parts[i + 2].strip()
+        i += 3
+        files = []
+        seen_files = set()
+        first_file = True
+        while i < plen and parts[i]:
+            fp = parts[i]
+            if first_file:
+                if fp.startswith("\n"):
+                    fp = fp[1:]
+                first_file = False
+            norm = normalize_repo_rel_path(fp)
+            if norm and len(files) < 10 and norm not in seen_files:
+                seen_files.add(norm)
+                files.append(norm)
+            i += 1
+        if i < plen and not parts[i]:
+            i += 1
+        if sha and subject and COMMIT_SHA_RE.fullmatch(sha):
+            out.append((sha, subject, body, files))
+    return out
+
+
+def _load_project_clusters(conn, proj):
+    cols = _table_columns(conn, "seeded_dead_ends")
+    if "simhash" in cols and "cluster_id" in cols:
+        rows = conn.execute(
+            "SELECT id, title, simhash, cluster_id FROM seeded_dead_ends WHERE project = ? ORDER BY id ASC",
+            (proj,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, title, '' AS simhash, '' AS cluster_id FROM seeded_dead_ends WHERE project = ? ORDER BY id ASC",
+            (proj,),
+        ).fetchall()
+    known = []
+    for r in rows:
+        sid = r["id"]
+        title = r["title"]
+        sh_hex = (r["simhash"] or "").strip()
+        if len(sh_hex) == 16:
+            try:
+                sh = int(sh_hex, 16)
+            except ValueError:
+                sh = compute_title_simhash(title)
+        else:
+            sh = compute_title_simhash(title)
+        cid = (r["cluster_id"] or "").strip() or sid
+        known.append((sid, sh, cid))
+    return known
+
+
+def _assign_cluster(known, self_id, sh):
+    best = None
+    for eid, esh, ecid in known:
+        dist = hamming_distance(sh, esh)
+        if dist <= 10:
+            cand = (dist, ecid, eid)
+            if best is None or cand < best:
+                best = cand
+    return best[1] if best is not None else self_id
+
+
 def op_seed_git(base_dir, project, repo_raw, limit=100):
     dbp = require_db(base_dir)
     proj = _validate_project_name(project, "--project")
@@ -2379,9 +2804,10 @@ def op_seed_git(base_dir, project, repo_raw, limit=100):
             str(canon_repo),
             "log",
             "-z",
+            "--name-only",
             "-n",
             str(lim),
-            "--pretty=format:%H%n%s%n%b",
+            "--pretty=format:%H%x00%s%x00%b%x00",
         ],
         timeout_sec=10.0,
         max_stdout=MAX_GIT_STDOUT,
@@ -2409,15 +2835,8 @@ def op_seed_git(base_dir, project, repo_raw, limit=100):
                 "ON CONFLICT(repo_path) DO UPDATE SET project = excluded.project, updated_at = excluded.updated_at",
                 (str(canon_repo), proj, now),
             )
-        for rec in raw_out.split("\x00"):
-            if not rec.strip():
-                continue
-            parts = rec.split("\n", 2)
-            sha = parts[0].strip() if len(parts) > 0 else ""
-            subject = parts[1].strip() if len(parts) > 1 else ""
-            body = parts[2].strip() if len(parts) > 2 else ""
-            if not sha or not subject or not COMMIT_SHA_RE.fullmatch(sha):
-                continue
+        known_clusters = _load_project_clusters(conn, proj)
+        for sha, subject, body, files in _parse_git_log_z_records(raw_out):
             scanned += 1
             hay = _ascii_lower(sanitize_text(f"{subject}\n{body}"))
             if not _has_word_signal(hay, GIT_SIGNALS):
@@ -2427,20 +2846,36 @@ def op_seed_git(base_dir, project, repo_raw, limit=100):
             title = single_line_trunc(_clean_text(subject), 160)
             reason = _pick_git_reason(subject, body)
             keywords = extract_keywords(title, 12)
+            sh = compute_title_simhash(title)
+            sh_hex = f"{sh:016x}"
+            cluster_id = _assign_cluster(known_clusters, sid, sh)
             cur = conn.execute(
                 "INSERT OR IGNORE INTO seeded_dead_ends("
-                "  id, project, source_kind, source_ref, title, reason, keywords_json, created_at"
-                ") VALUES(?, ?, 'git_revert', ?, ?, ?, ?, ?)",
-                (sid, proj, sha, title, reason, json.dumps(keywords, ensure_ascii=False), now),
+                "  id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id, created_at"
+                ") VALUES(?, ?, 'git_revert', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sid,
+                    proj,
+                    sha,
+                    title,
+                    reason,
+                    json.dumps(keywords, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(files, ensure_ascii=False, separators=(",", ":")),
+                    sh_hex,
+                    cluster_id,
+                    now,
+                ),
             )
             if cur.rowcount > 0:
                 inserted += 1
+                known_clusters.append((sid, sh, cluster_id))
             items.append({
                 "id": sid,
                 "source_ref": sha,
                 "title": title,
                 "reason": reason,
                 "keywords": keywords,
+                "files": files,
             })
         conn.commit()
     except WipGateError:
@@ -2563,6 +2998,7 @@ def op_seed_markdown(base_dir, project, md_dir_raw, limit=500):
         conn.execute("BEGIN IMMEDIATE")
         _require_allowed_project(conn, proj)
         now = now_iso(conn)
+        known_clusters = _load_project_clusters(conn, proj)
         for rel, full in files:
             try:
                 st = os.stat(full)
@@ -2587,14 +3023,28 @@ def op_seed_markdown(base_dir, project, md_dir_raw, limit=500):
             title = _extract_md_title(body, rel)
             reason = _extract_md_reason(body, title)
             keywords = extract_keywords(title, 12)
+            sh = compute_title_simhash(title)
+            sh_hex = f"{sh:016x}"
+            cluster_id = _assign_cluster(known_clusters, sid, sh)
             cur = conn.execute(
                 "INSERT OR IGNORE INTO seeded_dead_ends("
-                "  id, project, source_kind, source_ref, title, reason, keywords_json, created_at"
-                ") VALUES(?, ?, 'markdown', ?, ?, ?, ?, ?)",
-                (sid, proj, rel, title, reason, json.dumps(keywords, ensure_ascii=False), now),
+                "  id, project, source_kind, source_ref, title, reason, keywords_json, files_json, simhash, cluster_id, created_at"
+                ") VALUES(?, ?, 'markdown', ?, ?, ?, ?, '[]', ?, ?, ?)",
+                (
+                    sid,
+                    proj,
+                    rel,
+                    title,
+                    reason,
+                    json.dumps(keywords, ensure_ascii=False, separators=(",", ":")),
+                    sh_hex,
+                    cluster_id,
+                    now,
+                ),
             )
             if cur.rowcount > 0:
                 inserted += 1
+                known_clusters.append((sid, sh, cluster_id))
             items.append({
                 "id": sid,
                 "source_ref": rel,
@@ -3735,16 +4185,28 @@ def _on_global_cooldown(conn, item_key, cooldown_hours):
     return row is not None
 
 
-def _format_dead_end_line(lang, item_id, title, reason):
+def _format_dead_end_line(lang, item_id, title, reason, related_count=0):
     clean_title = single_line_trunc(title, 72)
     clean_reason = single_line_trunc(reason, 100)
+    if related_count == 0:
+        rel_suffix = ""
+    elif lang == "sk":
+        if related_count == 1:
+            word = "súvisiaca"
+        elif 2 <= related_count <= 4:
+            word = "súvisiace"
+        else:
+            word = "súvisiacich"
+        rel_suffix = f" (+{related_count} {word})"
+    else:
+        rel_suffix = f" (+{related_count} related)"
     if not clean_reason or _ascii_lower(clean_reason) == _ascii_lower(clean_title):
         if lang == "sk":
-            return f"[WIPGATE] Slepá ulička ({item_id}): {clean_title}"
-        return f"[WIPGATE] Past dead end ({item_id}): {clean_title}"
+            return f"[WIPGATE] Slepá ulička ({item_id}): {clean_title}{rel_suffix}"
+        return f"[WIPGATE] Past dead end ({item_id}): {clean_title}{rel_suffix}"
     if lang == "sk":
-        return f"[WIPGATE] Slepá ulička ({item_id}): {clean_title} — {clean_reason}"
-    return f"[WIPGATE] Past dead end ({item_id}): {clean_title} -- {clean_reason}"
+        return f"[WIPGATE] Slepá ulička ({item_id}): {clean_title} — {clean_reason}{rel_suffix}"
+    return f"[WIPGATE] Past dead end ({item_id}): {clean_title} -- {clean_reason}{rel_suffix}"
 
 
 def _format_hint_line(kind, lang, project, item_id, label, stale_warn_days=7):
@@ -3762,18 +4224,163 @@ def _format_hint_line(kind, lang, project, item_id, label, stale_warn_days=7):
     return f"[WIPGATE] Idea {item_id} ({project}): {clean_label} -- run wipgate collide --project {project}"
 
 
-def _find_dead_end_match(conn, targets, query, conv_id, lang):
+def _count_tf(tokens):
+    counts = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    return counts, len(tokens)
+
+
+def _collect_repo_roots(conn, cfg, target_set):
+    roots = []
+    seen = set()
+
+    def _push_root(raw):
+        exp_str = os.path.expanduser((raw or "").strip())
+        if not exp_str:
+            return
+        candidates = [exp_str]
+        try:
+            res = str(Path(exp_str).resolve())
+            if res != exp_str:
+                candidates.append(res)
+        except OSError:
+            pass
+        for cand in candidates:
+            norm, is_abs = normalize_path_keep_abs(cand)
+            if is_abs and len(norm) > 1:
+                low = _ascii_lower(norm)
+                if low not in seen:
+                    seen.add(low)
+                    roots.append(low)
+
+    for repo_raw, proj_raw in (cfg.get("repo_projects") or {}).items():
+        if _ascii_lower(str(proj_raw).strip()) in target_set:
+            _push_root(repo_raw)
+    for repo_raw in cfg.get("allowed_repos") or []:
+        _push_root(repo_raw)
+    if _table_exists(conn, "repo_project_map"):
+        for r in conn.execute("SELECT repo_path, project FROM repo_project_map").fetchall():
+            if _ascii_lower(str(r["project"] or "").strip()) in target_set:
+                _push_root(r["repo_path"])
+    roots.sort(key=lambda s: (-len(s), s))
+    return roots
+
+
+def _build_query_path_specs(raw_paths, cwd, repo_roots):
+    out = []
+    seen = set()
+
+    def _add_spec(rel_low, allow_bare_exact):
+        if rel_low and (rel_low, allow_bare_exact) not in seen:
+            seen.add((rel_low, allow_bare_exact))
+            out.append((rel_low, allow_bare_exact))
+
+    for raw in raw_paths:
+        trimmed = (raw or "").strip()
+        if not trimmed:
+            continue
+        expanded = os.path.expanduser(trimmed)
+        norm, is_abs = normalize_path_keep_abs(expanded)
+        if not norm:
+            continue
+        had_slash = ("/" in trimmed) or ("\\" in trimmed)
+        if is_abs:
+            stripped = False
+            candidates = [_ascii_lower(norm)]
+            try:
+                if os.path.exists(expanded):
+                    cn, c_abs = normalize_path_keep_abs(str(Path(expanded).resolve()))
+                    if c_abs:
+                        candidates.append(_ascii_lower(cn))
+            except OSError:
+                pass
+            for cand in candidates:
+                for root in repo_roots:
+                    rlen = len(root)
+                    if cand.startswith(root) and len(cand) > rlen and cand[rlen] == "/":
+                        rel = cand[rlen + 1 :]
+                        if rel:
+                            _add_spec(rel, True)
+                            stripped = True
+            if not stripped and norm.startswith("/"):
+                rel = norm[1:]
+                if rel:
+                    _add_spec(_ascii_lower(rel), False)
+        else:
+            low = _ascii_lower(norm)
+            allow_bare = had_slash or (not is_generic_basename(low))
+            _add_spec(low, allow_bare)
+            cwd_s = (cwd or "").strip()
+            if cwd_s:
+                joined = os.path.join(os.path.expanduser(cwd_s), norm)
+                try:
+                    if os.path.exists(joined):
+                        cn, c_abs = normalize_path_keep_abs(str(Path(joined).resolve()))
+                        if c_abs:
+                            c_low = _ascii_lower(cn)
+                            for root in repo_roots:
+                                rlen = len(root)
+                                if c_low.startswith(root) and len(c_low) > rlen and c_low[rlen] == "/":
+                                    rel = c_low[rlen + 1 :]
+                                    if rel:
+                                        _add_spec(rel, True)
+                except OSError:
+                    pass
+    return out
+
+
+def _match_file_path(specs, files):
+    best = 0
+    for f in files:
+        f_low = _ascii_lower(normalize_repo_rel_path(f))
+        if not f_low:
+            continue
+        flen = len(f_low)
+        for qp_low, allow_bare_exact in specs:
+            if qp_low == f_low:
+                if "/" in qp_low or allow_bare_exact:
+                    return 2
+            qlen = len(qp_low)
+            if "/" in f_low and qlen > flen + 1:
+                off = qlen - flen
+                if qp_low[off - 1] == "/" and qp_low[off:] == f_low:
+                    best = max(best, 1)
+            if "/" in qp_low and flen > qlen + 1:
+                off = flen - qlen
+                if f_low[off - 1] == "/" and f_low[off:] == qp_low:
+                    best = max(best, 1)
+    return best
+
+
+def _find_dead_end_match(conn, cfg, targets, query, conv_id, lang, extra_paths=None, cwd=None):
+    if not targets:
+        return "none", None, None
     q_tokens = extract_specific_tokens(query)
-    if len(q_tokens) < 2 or not targets:
+    q_compounds = extract_compound_tokens(query)
+    raw_paths = list(extra_paths) if extra_paths else []
+    raw_paths.extend(extract_paths_from_text(query))
+    if len(q_tokens) + len(q_compounds) < 2 and not raw_paths:
         return "none", None, None
     target_lows = sorted({_ascii_lower(t.strip()) for t in targets if t and t.strip()})
     if not target_lows:
         return "none", None, None
+    target_set = set(target_lows)
+    repo_roots = _collect_repo_roots(conn, cfg, target_set) if raw_paths else []
+    path_specs = _build_query_path_specs(raw_paths, cwd, repo_roots) if raw_paths else []
+    if len(q_tokens) + len(q_compounds) < 2 and not path_specs:
+        return "none", None, None
+
+    q_soft_vec = sorted(t for t in (q_tokens | set(q_compounds)) if len(t) >= 5)
+    q_ngrams = [(t, *token_ngrams(t)) for t in q_soft_vec]
+    need_soft = bool(q_ngrams)
+    cand_ng_cache = {}
+
     placeholders = ",".join("?" for _ in target_lows)
     candidates = []
     if _table_exists(conn, "hypotheses"):
         h_rows = conn.execute(
-            "SELECT id, title, mechanism, coalesce(close_reason, '') AS close_reason, coalesce(never_when, '') AS never_when "
+            "SELECT id, target_project, title, mechanism, coalesce(close_reason, '') AS close_reason, coalesce(never_when, '') AS never_when "
             "  FROM hypotheses "
             f" WHERE lower(target_project) IN ({placeholders}) "
             "   AND status IN ('dead_hard','dead_by_regime') "
@@ -3782,21 +4389,76 @@ def _find_dead_end_match(conn, targets, query, conv_id, lang):
         ).fetchall()
         for r in h_rows:
             hid = r["id"]
-            primary_toks = extract_specific_tokens(r["title"])
-            all_toks = primary_toks | extract_specific_tokens(f"{r['title']} {r['mechanism']} {r['close_reason']} {r['never_when']}")
-            shown_reason = r["close_reason"] if r["close_reason"].strip() else r["never_when"]
-            candidates.append((0, hid, r["title"], shown_reason, primary_toks, all_toks))
-    if _table_exists(conn, "seeded_dead_ends"):
+            proj_low = _ascii_lower(r["target_project"])
+            title = r["title"]
+            mech = r["mechanism"]
+            reason = r["close_reason"]
+            nw = r["never_when"]
+            t_tf, dl_t = _count_tf(_extract_specific_tokens_tf(title))
+            n_tf, dl_n = _count_tf(_extract_specific_tokens_tf(nw))
+            r_tf, dl_r = _count_tf(_extract_specific_tokens_tf(f"{reason} {mech}"))
+            primary_toks = set(t_tf.keys())
+            all_toks = primary_toks | set(n_tf.keys()) | set(r_tf.keys())
+            comp_prim = set(extract_compound_tokens(title)) if need_soft and ("-" in title or "_" in title) else set()
+            comp_reason = (
+                set(extract_compound_tokens(f"{reason} {mech} {nw}"))
+                if need_soft and ("-" in reason or "_" in reason or "-" in mech or "_" in mech or "-" in nw or "_" in nw)
+                else set()
+            )
+            shown_reason = reason if reason.strip() else nw
+            candidates.append({
+                "src_prio": 0,
+                "id": hid,
+                "project_low": proj_low,
+                "cluster_key": f"hyp:{hid}",
+                "title": title,
+                "reason": shown_reason,
+                "primary_tokens": primary_toks,
+                "all_tokens": all_toks,
+                "t_tf": t_tf,
+                "n_tf": n_tf,
+                "r_tf": r_tf,
+                "dl_t": dl_t,
+                "dl_n": dl_n,
+                "dl_r": dl_r,
+                "comp_prim": comp_prim,
+                "comp_reason": comp_reason,
+                "files": [],
+                "simhash": 0,
+                "raw_cluster_id": "",
+            })
+    try:
         s_rows = conn.execute(
-            "SELECT id, title, reason, keywords_json "
+            "SELECT id, project, title, reason, keywords_json, files_json, simhash, cluster_id "
             "  FROM seeded_dead_ends "
             f" WHERE lower(project) IN ({placeholders}) "
             " ORDER BY id ASC",
             tuple(target_lows),
         ).fetchall()
+    except sqlite3.OperationalError:
+        if _table_exists(conn, "seeded_dead_ends"):
+            cols = _table_columns(conn, "seeded_dead_ends")
+            f_col = "files_json" if "files_json" in cols else "'[]' AS files_json"
+            sh_col = "simhash" if "simhash" in cols else "'' AS simhash"
+            cid_col = "cluster_id" if "cluster_id" in cols else "'' AS cluster_id"
+            s_rows = conn.execute(
+                f"SELECT id, project, title, reason, keywords_json, {f_col}, {sh_col}, {cid_col} "
+                "  FROM seeded_dead_ends "
+                f" WHERE lower(project) IN ({placeholders}) "
+                " ORDER BY id ASC",
+                tuple(target_lows),
+            ).fetchall()
+        else:
+            s_rows = []
+    if s_rows:
         for r in s_rows:
             sid = r["id"]
-            primary_toks = extract_specific_tokens(r["title"])
+            proj_low = _ascii_lower(r["project"])
+            title = r["title"]
+            reason = r["reason"]
+            t_tf, dl_t = _count_tf(_extract_specific_tokens_tf(title))
+            title_set = set(t_tf.keys())
+            primary_toks = set(title_set)
             try:
                 kws = json.loads(r["keywords_json"])
             except ValueError:
@@ -3812,57 +4474,247 @@ def _find_dead_end_match(conn, targets, query, conv_id, lang):
                             and (len(folded) >= 4 or folded in TECH_ACRONYMS)
                             and folded not in STOPWORDS
                         ):
-                            primary_toks.add(folded)
-            all_toks = primary_toks | extract_specific_tokens(r["reason"])
-            candidates.append((1, sid, r["title"], r["reason"], primary_toks, all_toks))
-    n_cands = len(candidates)
-    if n_cands == 0:
+                            if folded not in primary_toks:
+                                primary_toks.add(folded)
+                                if folded not in title_set:
+                                    t_tf[folded] = t_tf.get(folded, 0) + 1
+                                    dl_t += 1
+            r_tf, dl_r = _count_tf(_extract_specific_tokens_tf(reason))
+            all_toks = primary_toks | set(r_tf.keys())
+            comp_prim = set(extract_compound_tokens(title)) if need_soft and ("-" in title or "_" in title) else set()
+            comp_reason = set(extract_compound_tokens(reason)) if need_soft and ("-" in reason or "_" in reason) else set()
+            files = []
+            if path_specs:
+                try:
+                    raw_files = json.loads(r["files_json"])
+                except ValueError:
+                    raw_files = []
+                if isinstance(raw_files, list):
+                    for item in raw_files:
+                        if isinstance(item, str):
+                            norm = normalize_repo_rel_path(item)
+                            if norm:
+                                files.append(norm)
+            sh_hex = (r["simhash"] or "").strip()
+            if len(sh_hex) == 16:
+                try:
+                    simhash = int(sh_hex, 16)
+                except ValueError:
+                    simhash = compute_title_simhash(title)
+            else:
+                simhash = compute_title_simhash(title)
+            candidates.append({
+                "src_prio": 1,
+                "id": sid,
+                "project_low": proj_low,
+                "cluster_key": "",
+                "title": title,
+                "reason": reason,
+                "primary_tokens": primary_toks,
+                "all_tokens": all_toks,
+                "t_tf": t_tf,
+                "n_tf": {},
+                "r_tf": r_tf,
+                "dl_t": dl_t,
+                "dl_n": 0,
+                "dl_r": dl_r,
+                "comp_prim": comp_prim,
+                "comp_reason": comp_reason,
+                "files": files,
+                "simhash": simhash,
+                "raw_cluster_id": (r["cluster_id"] or "").strip(),
+            })
+    if not candidates:
         return "none", None, None
+
+    proj_reps = {}
+    for cand in candidates:
+        if cand["src_prio"] == 1 and cand["raw_cluster_id"]:
+            proj_reps.setdefault(cand["project_low"], []).append((cand["simhash"], cand["raw_cluster_id"]))
+    for cand in candidates:
+        if cand["src_prio"] == 1:
+            if cand["raw_cluster_id"]:
+                cid = cand["raw_cluster_id"]
+            else:
+                reps = proj_reps.setdefault(cand["project_low"], [])
+                best_rep = None
+                for r_sh, r_cid in reps:
+                    dist = hamming_distance(cand["simhash"], r_sh)
+                    if dist <= 10:
+                        pair = (dist, r_cid)
+                        if best_rep is None or pair < best_rep:
+                            best_rep = pair
+                if best_rep is not None:
+                    cid = best_rep[1]
+                else:
+                    cid = cand["id"]
+                    reps.append((cand["simhash"], cid))
+            cand["cluster_key"] = f"sde:{cand['project_low']}:{cid}"
+
+    clusters = {}
+    for idx, cand in enumerate(candidates):
+        clusters.setdefault(cand["cluster_key"], []).append(idx)
+    n_clusters = len(clusters)
+    df_cap = max(2, n_clusters // 5)
+
     df = {}
-    for _, _, _, _, _, all_toks in candidates:
-        for tok in all_toks:
+    sum_dl_t = 0.0
+    cnt_dl_t = 0
+    sum_dl_n = 0.0
+    cnt_dl_n = 0
+    sum_dl_r = 0.0
+    cnt_dl_r = 0
+    for members in clusters.values():
+        union_toks = set()
+        s_t = 0
+        s_n = 0
+        s_r = 0
+        for idx in members:
+            c = candidates[idx]
+            union_toks |= c["all_tokens"] | c["comp_prim"] | c["comp_reason"]
+            s_t += c["dl_t"]
+            s_n += c["dl_n"]
+            s_r += c["dl_r"]
+        for tok in union_toks:
             df[tok] = df.get(tok, 0) + 1
-    df_cap = max(2, n_cands // 5)
+        mlen = float(len(members))
+        if s_t > 0:
+            sum_dl_t += float(s_t) / mlen
+            cnt_dl_t += 1
+        if s_n > 0:
+            sum_dl_n += float(s_n) / mlen
+            cnt_dl_n += 1
+        if s_r > 0:
+            sum_dl_r += float(s_r) / mlen
+            cnt_dl_r += 1
+    avgdl_t = (sum_dl_t / float(cnt_dl_t)) if cnt_dl_t > 0 else 0.0
+    avgdl_n = (sum_dl_n / float(cnt_dl_n)) if cnt_dl_n > 0 else 0.0
+    avgdl_r = (sum_dl_r / float(cnt_dl_r)) if cnt_dl_r > 0 else 0.0
+
+    shown_set = set()
+    if conv_id and _table_exists(conn, "hint_log"):
+        for r in conn.execute("SELECT DISTINCT item_key FROM hint_log WHERE conv_id = ?", (conv_id,)).fetchall():
+            shown_set.add(r[0])
+    suppressed_clusters = set()
+    if shown_set:
+        for ckey, members in clusters.items():
+            if any(f"dead_end:{candidates[idx]['id']}" in shown_set for idx in members):
+                suppressed_clusters.add(ckey)
+
+    n_f = float(n_clusters)
     best = None
     suppressed_hit = False
-    for src_prio, cid_item, title, reason, primary_toks, all_toks in candidates:
-        overlap = q_tokens & all_toks
-        total_ov = len(overlap)
-        prim_ov = len(q_tokens & primary_toks)
-        if total_ov < 2 or prim_ov < 1:
+    for cand in candidates:
+        path_tier = _match_file_path(path_specs, cand["files"]) if path_specs else 0
+        exact_ov = [t for t in q_tokens if t in cand["all_tokens"]]
+        exact_prim_cnt = sum(1 for t in exact_ov if t in cand["primary_tokens"])
+        matched_cands = set(exact_ov)
+        soft_matches = []
+        can_pass_soft = path_tier > 0 or (
+            len(exact_ov) + len(q_ngrams) >= 2
+            and (n_clusters < 8 or exact_prim_cnt + len(q_ngrams) >= 2)
+        )
+        if can_pass_soft and q_ngrams:
+            soft_cand_toks = sorted(
+                t
+                for t in (cand["all_tokens"] | cand["comp_prim"] | cand["comp_reason"])
+                if len(t) >= 5 and t not in matched_cands
+            )
+            if soft_cand_toks:
+                exact_ov_set = set(exact_ov)
+                for qt, qg, qsq, qrlen in q_ngrams:
+                    if qt in exact_ov_set:
+                        continue
+                    best_ct = None
+                    for ct in soft_cand_toks:
+                        if ct in matched_cands:
+                            continue
+                        n_raw = max(0, min(len(ct), 32) * 2 - 1)
+                        if qrlen * 3 < n_raw or n_raw * 3 < qrlen:
+                            continue
+                        ng = cand_ng_cache.get(ct)
+                        if ng is None:
+                            ng = token_ngrams(ct)
+                            cand_ng_cache[ct] = ng
+                        cos = ngram_cos_ge_072(qg, qsq, qrlen, ng[0], ng[1], ng[2])
+                        if cos is not None:
+                            if best_ct is None or cos > best_ct[0] or (cos == best_ct[0] and ct < best_ct[1]):
+                                best_ct = (cos, ct)
+                    if best_ct is not None:
+                        ct = best_ct[1]
+                        matched_cands.add(ct)
+                        soft_matches.append(ct)
+        total_ov = len(exact_ov) + len(soft_matches)
+        soft_prim_cnt = sum(1 for ct in soft_matches if ct in cand["primary_tokens"] or ct in cand["comp_prim"])
+        prim_ov = exact_prim_cnt + soft_prim_cnt
+        if path_tier == 0 and (total_ov < 2 or prim_ov < 1):
             continue
-        idf_sum = 0.0
-        for tok in sorted(overlap):
-            idf_sum += math.log((n_cands + 1.0) / (df.get(tok, 0) + 0.5))
-        idf_milli = int(math.floor(idf_sum * 1000.0 + 0.5))
-        if n_cands >= 8:
-            primary_len = len(primary_toks)
-            has_rare = any(df.get(tok, 0) <= df_cap for tok in overlap)
+        matched_pairs = [(t, 1.0) for t in exact_ov]
+        matched_pairs.extend((ct, 0.8) for ct in soft_matches)
+        matched_pairs.sort(key=lambda pair: pair[0])
+
+        score = 0.0
+        for tok, mult in matched_pairs:
+            tf_norm = 0.0
+            if cand["dl_t"] > 0 and avgdl_t > 0.0:
+                tf_t = cand["t_tf"].get(tok, 0) + (1 if tok in cand["comp_prim"] and tok not in cand["t_tf"] else 0)
+                if tf_t > 0:
+                    bt = 0.25 + 0.75 * (float(cand["dl_t"]) / avgdl_t)
+                    tf_norm += 2.0 * float(tf_t) / bt
+            if cand["dl_n"] > 0 and avgdl_n > 0.0:
+                tf_n = cand["n_tf"].get(tok, 0)
+                if tf_n > 0:
+                    bn = 0.25 + 0.75 * (float(cand["dl_n"]) / avgdl_n)
+                    tf_norm += 1.5 * float(tf_n) / bn
+            if cand["dl_r"] > 0 and avgdl_r > 0.0:
+                tf_r = cand["r_tf"].get(tok, 0) + (
+                    1
+                    if tok in cand["comp_reason"] and tok not in cand["comp_prim"] and tok not in cand["r_tf"]
+                    else 0
+                )
+                if tf_r > 0:
+                    br = 0.25 + 0.75 * (float(cand["dl_r"]) / avgdl_r)
+                    tf_norm += 1.0 * float(tf_r) / br
+            if tf_norm > 0.0:
+                d = float(max(1, df.get(tok, 1)))
+                idf = math.log((n_f + 1.0) / (d + 0.5))
+                tf_sat = (tf_norm * 2.2) / (1.2 + tf_norm)
+                score += mult * idf * tf_sat
+        score_milli = int(math.floor(score * 1000.0 + 0.5))
+        if path_tier == 0 and n_clusters >= 8:
+            primary_len = len(cand["primary_tokens"])
+            has_rare = any(df.get(t, n_clusters) <= df_cap for t, _ in matched_pairs)
             strong_match = (total_ov >= 3 and prim_ov * 100 >= 45 * primary_len) or (
-                primary_len <= 3 and prim_ov >= 2 and idf_milli >= 4500
+                primary_len <= 3 and prim_ov >= 2 and score_milli >= 4500
             )
             if prim_ov < 2 or not has_rare or not strong_match:
                 continue
-        key = f"dead_end:{cid_item}"
-        if _shown_in_conv(conn, conv_id, key):
+        if cand["cluster_key"] in suppressed_clusters:
             suppressed_hit = True
             continue
-        rank = (idf_milli, total_ov, prim_ov)
+        related_count = max(0, len(clusters.get(cand["cluster_key"], ())) - 1)
+        rank = (path_tier, score_milli, total_ov, prim_ov)
         if (
             best is None
             or rank > best[0]
-            or (rank == best[0] and (src_prio < best[1] or (src_prio == best[1] and cid_item < best[2])))
+            or (
+                rank == best[0]
+                and (
+                    cand["src_prio"] < best[1]
+                    or (cand["src_prio"] == best[1] and cand["id"] < best[2])
+                )
+            )
         ):
-            best = (rank, src_prio, cid_item, title, reason)
+            best = (rank, cand["src_prio"], cand["id"], cand["title"], cand["reason"], related_count)
     if best is not None:
-        _, _, bid, btitle, breason = best
-        return "matched", f"dead_end:{bid}", _format_dead_end_line(lang, bid, btitle, breason)
+        _, _, bid, btitle, breason, brel = best
+        return "matched", f"dead_end:{bid}", _format_dead_end_line(lang, bid, btitle, breason, brel)
     if suppressed_hit:
         return "suppressed", None, None
     return "none", None, None
 
 
-def _eval_hint_targets(base_dir, targets, query=None, conv_id=None, cooldown_hours=None, lang_opt=None, dry_run=False, ignore_write_error=False):
+def _eval_hint_targets(base_dir, targets, query=None, conv_id=None, cooldown_hours=None, lang_opt=None, dry_run=False, ignore_write_error=False, extra_paths=None, cwd=None):
     dbp = db_path_for(base_dir)
     if not dbp.is_file():
         return {
@@ -3893,6 +4745,7 @@ def _eval_hint_targets(base_dir, targets, query=None, conv_id=None, cooldown_hou
             "reason": "no_match",
         }
     q = (query or "").strip()
+    paths_in = list(extra_paths) if extra_paths else []
     placeholders = ",".join("?" for _ in target_lows)
     conn = open_ro(dbp)
     try:
@@ -3900,13 +4753,16 @@ def _eval_hint_targets(base_dir, targets, query=None, conv_id=None, cooldown_hou
             db_s = load_db_settings(conn, cfg)
             picked = None
             suppressed_reason = None
-            if q:
-                st_m, key, line = _find_dead_end_match(conn, target_list, q, cid, lang)
+            low_prio_blocked = False
+            if q or paths_in:
+                st_m, key, line = _find_dead_end_match(
+                    conn, cfg, target_list, q, cid, lang, extra_paths=paths_in, cwd=cwd
+                )
                 if st_m == "matched":
                     picked = (0, "dead_end_warning", key, line)
                 elif st_m == "suppressed":
                     suppressed_reason = "already_shown_in_conv"
-            if picked is None and _table_exists(conn, "hypotheses"):
+            if q and picked is None and _table_exists(conn, "hypotheses"):
                 if db_s["require_independent_verifier"]:
                     ver_filter = (
                         "AND sr.verifier_mode IN ('independent','external_benchmark') "
@@ -3946,8 +4802,9 @@ def _eval_hint_targets(base_dir, targets, query=None, conv_id=None, cooldown_hou
                     line = _format_hint_line("verdict_ready", lang, r["target_project"], r["id"], r["title"], db_s["stale_warn_days"])
                     picked = (1, "verdict_ready", key, line)
                     break
-            low_prio_blocked = _any_shown_in_conv(conn, cid)
-            if picked is None and not low_prio_blocked and _table_exists(conn, "hypotheses"):
+            if q:
+                low_prio_blocked = _any_shown_in_conv(conn, cid)
+            if q and picked is None and not low_prio_blocked and _table_exists(conn, "hypotheses"):
                 rows = conn.execute(
                     "SELECT h.id, h.target_project, h.title "
                     "  FROM hypotheses h "
@@ -4176,6 +5033,36 @@ def resolve_hook_targets(conn, explicit_project, payload, cwd_raw, cfg):
     return []
 
 
+def _extract_hook_json_paths(payload):
+    out = []
+
+    def _push_s(v):
+        if isinstance(v, str) and v.strip():
+            out.append(v.strip())
+
+    for k in ("file_path", "path"):
+        _push_s(payload.get(k))
+    files_val = payload.get("files")
+    if isinstance(files_val, list):
+        for item in files_val:
+            if isinstance(item, str):
+                _push_s(item)
+            elif isinstance(item, dict):
+                _push_s(item.get("file_path"))
+                _push_s(item.get("path"))
+    elif isinstance(files_val, str):
+        _push_s(files_val)
+    ti = payload.get("tool_input")
+    if isinstance(ti, dict):
+        for k in ("file_path", "path"):
+            _push_s(ti.get(k))
+        ti_files = ti.get("files")
+        if isinstance(ti_files, list):
+            for item in ti_files:
+                _push_s(item)
+    return out
+
+
 def op_hook(base_dir, stdin_text, project_opt=None, fmt="claude-code", lang_opt=None, dry_run=False):
     empty_resp = "" if fmt == "plain" else "{}\n"
     if fmt not in ("claude-code", "generic", "plain"):
@@ -4196,7 +5083,8 @@ def op_hook(base_dir, stdin_text, project_opt=None, fmt="claude-code", lang_opt=
             if isinstance(v, str) and v.strip():
                 query = v.strip()
                 break
-        if not query:
+        stdin_paths = _extract_hook_json_paths(payload)
+        if not query and not stdin_paths:
             return empty_resp
         conv_id = ""
         for k in ("session_id", "conversation_id", "conv_id"):
@@ -4212,6 +5100,12 @@ def op_hook(base_dir, stdin_text, project_opt=None, fmt="claude-code", lang_opt=
             if isinstance(v, str) and v.strip():
                 cwd = v.strip()
                 break
+        if not cwd:
+            for p in stdin_paths:
+                pt = p.strip()
+                if pt.startswith("/") or pt.startswith("~/"):
+                    cwd = str(Path(os.path.expanduser(pt)).parent)
+                    break
         cfg = load_config(base_dir)
         if lang_opt is not None and _ascii_lower(lang_opt.strip()) not in ("en", "sk"):
             return empty_resp
@@ -4234,6 +5128,8 @@ def op_hook(base_dir, stdin_text, project_opt=None, fmt="claude-code", lang_opt=
             lang_opt=lang_opt,
             dry_run=dry_run,
             ignore_write_error=True,
+            extra_paths=stdin_paths,
+            cwd=cwd or None,
         )
         if not res.get("emit"):
             return empty_resp
