@@ -1,7 +1,7 @@
 {
   "name": "wipgate",
   "displayName": "WipGate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Dead-end memory and SQLite-enforced WIP limits for AI coding agents, with day-one git/markdown seeding, Claude Code prompt hooks, and verified benchmark gates.",
   "author": "WipGate Contributors",
   "license": "MIT",

@@ -14,7 +14,7 @@ import unicodedata
 import urllib.parse
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 OPEN_STATUSES = ("open", "attacking", "spiking", "unresolved")
 TERMINAL_STATUSES = ("shipped", "dead_hard", "dead_by_regime", "expired", "dropped")
 VALID_ORIGINS = ("product_pull", "cross_collision", "anti_memory", "resurrection")

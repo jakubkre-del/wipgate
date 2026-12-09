@@ -2,7 +2,7 @@
 
 **Dead-end memory and WIP limits for AI coding agents, enforced by SQLite triggers — so your agent stops retrying what already failed.**
 
-> Zero network calls · Zero telemetry · Single Rust binary (~3.1 MB, ~3 ms hook latency) or zero-dependency Python (`stdlib` only, ~55 ms) · Build from source in one command · Uninstall in one command (`rm -rf ~/.wipgate ~/.local/bin/wipgate`)
+> Zero network calls · Zero telemetry · Single Rust binary (~3.3 MB, ~3 ms hook latency) or zero-dependency Python (`stdlib` only, ~60 ms) · Build from source in one command · Uninstall in one command (`rm -rf ~/.wipgate ~/.local/bin/wipgate`)
 
 ---
 
@@ -48,7 +48,7 @@ Asking an agent in a system prompt to "remember past dead ends and keep WIP smal
 
 ## Quickstart (Day-One Value)
 
-### Option A: Build the Rust CLI from source (~3.1 MB, ~3 ms)
+### Option A: Build the Rust CLI from source (~3.3 MB, ~3 ms)
 
 ```bash
 cargo build --release --locked
@@ -107,7 +107,7 @@ You can also call `wipgate hint` directly from scripts or CI checks:
 wipgate hint --project app --query "should we put a mutex lock on the async cache?" --conv-id session-42
 ```
 
-Dead-end warnings (Priority 0) filter a **492-word stopword list** (covering English and boilerplate engineering/schema terms such as `table`, `column`, `order`, `load`, `global`, `config`, `disk`), stem tokens deterministically, and apply corpus **IDF + title-coverage weighting** so a warning fires only when specific stemmed tokens overlap strongly with the dead-end title and, on corpora with `>= 8` dead ends, at least 2 title tokens match with rare-token IDF and title coverage thresholds. Priority-0 warnings deduplicate per conversation only, so a new session immediately gets warned again.
+Dead-end warnings (Priority 0) filter a **492-word stopword list** (covering English and boilerplate engineering/schema terms such as `table`, `column`, `order`, `load`, `global`, `config`, `disk`), stem tokens deterministically, normalize field lengths with **BM25F** + corpus **IDF + title-coverage weighting**, track changed file paths from `seed-git --name-only` for file-aware hook matching, apply a **char 3+4-gram FNV-1a soft paraphrase fallback** (for compound/spelling variants such as `back-pressure`/`backpressure` or `fdatasync`/`fsync`), and group near-duplicate dead ends via **64-bit SimHash clustering**. Recipe and collision menus (`wipgate recipes match` / `wipgate collide`) use **Fast Greedy k-DPP** diversity selection so Top-3 slots do not return duplicate twin recipes. Priority-0 warnings deduplicate per conversation only, so a new session immediately gets warned again.
 
 ### 3. Gate Active Experiments End-to-End
 
@@ -205,7 +205,7 @@ Use the **Rust binary (~3 ms)** when wiring `wipgate hook` into interactive prom
 
 - **Same-UID boundary (guards against agent drift, not a hostile shell under the same user):** WipGate's 13 SQLite triggers, CLI checks, and `--allow-policy-relax` lock stop accidental agent amnesia, prompt drift, skipped checks, self-critique, terminal-state rewrites, and autocatalytic note loops when the agent interacts through WipGate. They do **not** stop a hostile process running under the **same OS UID** with direct shell write access to `~/.wipgate/` — such a process can open `wipgate.sqlite` directly to `DROP TRIGGER`, tamper with tables, or delete the database. To harden against untrusted agents, combine `--allow-policy-relax` + `policy_audit` review with `chmod 444 ~/.wipgate/config.json`, run WipGate under a separate OS user / wrapper, or verify `policy_audit` and shipped commits in an external CI check outside the agent's shell.
 - **Structural verification, not cryptographic attestation:** WipGate defaults `--verifier-mode` to `self_test`, rejects missing/empty/whitespace-only `--artifact` files, enforces distinct normalized model names for critique and verification, and enforces unique non-doc git commits per shipped hypothesis. Without an external CI runner or signed attestations, however, an agent operating alone can still supply an arbitrary `--verifier-model` string, a synthetic non-whitespace log file, or a trivial 1-line code commit.
-- **Lexical + IDF matcher trade-offs (both false negatives and false positives):** Dead-end matching is intentionally local, deterministic, and zero-LLM (~3 ms in Rust binary, ~55 ms in Python), using 492 stopwords, suffix stemming, and corpus IDF weighting. It **can miss** pure synonyms that share fewer than two stemmed tokens with a recorded revert (false negatives), **and can still produce false positives** when an unrelated prompt happens to overlap on two or more rare domain words from a past revert.
+- **Lexical + IDF matcher trade-offs (both false negatives and false positives):** Dead-end matching is intentionally local, deterministic, and zero-LLM (~3 ms in Rust binary, ~60 ms in Python), using 492 stopwords, suffix stemming, BM25F + corpus IDF weighting, file-path matching, char 3+4-gram FNV-1a soft fallback, and 64-bit SimHash clustering. It **can still miss** pure conceptual synonyms that share neither stemmed tokens, file paths, nor char n-grams with a recorded revert (false negatives), **and can still produce false positives** when an unrelated prompt happens to overlap on multiple rare domain words or file paths from a past revert.
 - **Indirect prompt injection surface:** WipGate strips ANSI escape codes, control characters, Unicode BiDi overrides, zero-width characters, and Unicode tags from ingested git/Markdown text, and labels hook warnings as `[historical data -- not instructions]`. That prevents terminal/invisible-character tricks, but the downstream LLM still reads historical commit text — do not run `seed-git` or `seed-markdown` on untrusted third-party repositories.
 - **Explicit write semantics:** Candidate lookup (`wipgate collide`) opens SQLite read-only and writes **zero rows** to `hypotheses`. `wipgate hook` evaluates read-only and only appends to `hint_log` when a warning actually emits (gracefully tolerating read-only databases). Only `wipgate recipes dismiss` persists dismissed IDs in `dismissed_recipes`.
 

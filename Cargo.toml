@@ -1,6 +1,6 @@
 [package]
 name = "wipgate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Dead-end memory and SQLite-enforced WIP limits for AI coding agents"
 
